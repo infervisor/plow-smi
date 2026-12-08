@@ -13,9 +13,6 @@ pub mod gpu;
 #[cfg(feature = "system")]
 pub mod system;
 
-#[cfg(feature = "tpu")]
-pub mod tpu;
-
 use async_trait::async_trait;
 
 use crate::error::Result;
@@ -25,7 +22,7 @@ use crate::error::Result;
 pub struct GpuSnapshot {
     /// Device index (0-based).
     pub index: u32,
-    /// Vendor identifier (`"nvidia"`, `"amd"`, or `"intel"`).
+    /// Vendor identifier (`"nvidia"`, `"amd"`, `"intel"`, `"apple"` or `"google"`).
     pub vendor: &'static str,
     /// Hostname of this machine.
     pub hostname: String,
@@ -57,6 +54,12 @@ pub struct GpuSnapshot {
     pub fan_speed: Option<u32>,
     /// Optional CPU/NPU/shared-memory telemetry; never treated as dedicated VRAM.
     pub soc: Option<plows_gpu::SocMetrics>,
+    /// Why some live values are missing, when the backend knows (for example
+    /// a TPU with no workload running).
+    pub notice: Option<String>,
+    /// One-word telemetry state for compact displays (`"live"`, `"idle"`,
+    /// `"no lib"`...), when the backend reports one.
+    pub state: Option<&'static str>,
 }
 
 impl GpuSnapshot {
@@ -86,6 +89,8 @@ impl GpuSnapshot {
             temperature_celsius: None,
             fan_speed: None,
             soc: None,
+            notice: None,
+            state: None,
         }
     }
 }

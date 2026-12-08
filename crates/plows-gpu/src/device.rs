@@ -16,6 +16,8 @@ pub enum Vendor {
     Intel,
     /// Apple Silicon integrated GPU and SoC telemetry (macOS).
     Apple,
+    /// Google Cloud TPU (PCI sysfs + runtime-loaded `libtpu`).
+    Google,
 }
 
 impl Vendor {
@@ -26,6 +28,7 @@ impl Vendor {
             Vendor::Amd => "amd",
             Vendor::Intel => "intel",
             Vendor::Apple => "apple",
+            Vendor::Google => "google",
         }
     }
 }

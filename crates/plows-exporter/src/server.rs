@@ -18,9 +18,6 @@ use crate::collector::system::SystemCollector;
 #[cfg(feature = "system")]
 use crate::metrics::system_metrics::update_system_metrics;
 
-#[cfg(feature = "tpu")]
-use crate::collector::tpu::TpuCollector;
-
 use crate::collector::network::InterfaceFilter;
 use crate::collector::wireguard::{WgCommand, WgState};
 use crate::metrics::network_metrics::NetworkMetrics;
@@ -38,11 +35,6 @@ pub fn run(config: Config) -> anyhow::Result<()> {
 
 async fn serve(config: Config) -> anyhow::Result<()> {
     anyhow::ensure!(config.interval > 0, "collection interval must be positive");
-    #[cfg(not(feature = "tpu"))]
-    anyhow::ensure!(
-        !config.tpu,
-        "TPU support requires building with --features tpu"
-    );
     #[cfg(not(feature = "system"))]
     anyhow::ensure!(
         !config.system,
@@ -65,10 +57,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     }
 
     // Build collector manager
-    #[allow(unused_mut)] // Mutated only when GPU/TPU features are enabled.
+    #[allow(unused_mut)] // Mutated only when the GPU feature is enabled.
     let mut manager = CollectorManager::new();
 
-    // Register unified GPU collector (plows-gpu: NVIDIA / AMD / Intel)
+    // Register unified GPU collector (plows-gpu: NVIDIA / AMD / Intel / Apple / TPU)
     #[cfg(feature = "gpu")]
     {
         let default_all = config.no_collectors_enabled();
@@ -77,26 +69,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             amd: config.amd_enabled() || default_all,
             intel: config.intel_enabled() || default_all,
             apple: config.apple_enabled() || default_all,
+            tpu: config.tpu_enabled() || default_all,
         };
         if filter.any() {
             info!(
-                "Registering plows-gpu collector (nvidia={} amd={} intel={} apple={})",
-                filter.nvidia, filter.amd, filter.intel, filter.apple
+                "Registering plows-gpu collector (nvidia={} amd={} intel={} apple={} tpu={})",
+                filter.nvidia, filter.amd, filter.intel, filter.apple, filter.tpu
             );
             let gpu = collector::gpu::GpuCollector::new(filter);
             if let Err(e) = manager.register(Box::new(gpu)).await {
                 warn!(error = %e, "GPU collector failed to initialize (continuing without it)");
             }
-        }
-    }
-
-    // Register TPU collector
-    #[cfg(feature = "tpu")]
-    if config.tpu_enabled() || config.no_collectors_enabled() {
-        info!("Registering Google Cloud TPU collector...");
-        let tpu = TpuCollector::new();
-        if let Err(e) = manager.register(Box::new(tpu)).await {
-            warn!(error = %e, "TPU collector failed to initialize (continuing without it)");
         }
     }
 

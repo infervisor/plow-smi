@@ -5,9 +5,9 @@
 [![Nix](https://img.shields.io/badge/Nix-flakes-5277C3.svg?logo=nixos&logoColor=white)](https://nixos.org/)
 [![Infervisor](https://img.shields.io/badge/by-Infervisor-111111.svg)](https://infervisor.ai)
 
-Production-grade GPU observability and control for heterogeneous compute — NVIDIA, AMD, Intel, and Apple Silicon — from one Rust workspace.
+Production-grade GPU observability and control for heterogeneous compute — NVIDIA, AMD, Intel, Apple Silicon and Google Cloud TPU — from one Rust workspace.
 
-**No compile-time GPU SDKs.** Vendor libraries (`libnvidia-ml`, `libze_loader`) are loaded at runtime with `dlopen`. AMD needs no library at all: telemetry and control come straight from the `amdgpu` kernel driver (sysfs, hwmon, KFD, DRM fdinfo), so ROCm is not required. One binary works on CPU-only hosts and enables GPUs automatically when drivers are present. On Apple Silicon, telemetry comes from macOS system frameworks, so nothing extra is installed.
+**No compile-time GPU SDKs.** Vendor libraries (`libnvidia-ml`, `libze_loader`, `libtpu`) are loaded at runtime with `dlopen`. AMD needs no library at all: telemetry and control come straight from the `amdgpu` kernel driver (sysfs, hwmon, KFD, DRM fdinfo), so ROCm is not required. One binary works on CPU-only hosts and enables GPUs automatically when drivers are present. On Apple Silicon, telemetry comes from macOS system frameworks, so nothing extra is installed.
 
 ![plows-top demo](assets/plows-top-demo.gif)
 
@@ -44,9 +44,9 @@ cargo build --release
 ./target/release/plows-ctl amd list
 ./target/release/plows-ctl apple info   # Apple Silicon, read-only
 
-# Unified CLI
+# Unified CLI (plow-smi alone opens the terminal monitor)
+./target/release/plow-smi
 ./target/release/plow-smi export --all
-./target/release/plow-smi top
 ./target/release/plow-smi ctl nvidia-list
 ./target/release/plow-smi ctl apple-info --format json   # Apple Silicon
 ./target/release/plow-smi export --apple --system         # Apple Silicon exporter
@@ -163,6 +163,7 @@ AWS CLI, jq, or GNU text utilities.
 | AMD `amdgpu` kernel driver (no ROCm) | — | Optional (auto) |
 | Intel Level Zero + `libze_loader.so` | — | Optional (auto) |
 | Apple Silicon (macOS, ARM64) | — | Built in (macOS system frameworks) |
+| Google Cloud TPU: chips from PCI sysfs; live metrics from a workload's `libtpu.so` | — | Optional (auto) |
 
 Missing vendors are logged and skipped — never crash the process.
 
@@ -239,6 +240,84 @@ Partitioned GPUs are represented once per PCI device; process VRAM is summed
 across all of that device's KFD partitions. DRM process discovery also includes
 video/JPEG/DMA activity, even when buffers reside in GTT instead of VRAM.
 
+### Google Cloud TPU
+
+TPU chips are listed from PCI sysfs alone, so a TPU VM with no workload, or no
+libtpu installed, still shows every chip and its generation:
+
+| Data | Source |
+|------|--------|
+| Chips | PCI functions with vendor `0x1ae0`, in PCI order (one per chip, any count per host) |
+| Generation | PCI device id (and subsystem id for v2/v3): v2, v3, v4, v5e, v5p, v6e. A newer accelerator-class device is listed as `Google TPU (device 0x…)` |
+| HBM total | Runtime value when a workload reports it, else the generation's specification |
+| Duty cycle (reported as utilization), HBM used | libtpu monitoring SDK (`duty_cycle_pct`, `hbm_capacity_usage`, `hbm_capacity_total`) |
+| libtpu version (reported as driver version) | `libtpu-<version>.dist-info` beside the library, else its build stamp |
+| Processes | `/proc/<pid>/fd` links to the chip's `/dev/vfio/<group>` or `/dev/vfio/devices/vfioN` (v5e and later) or `/dev/accelN` (v2–v4) |
+
+Live metrics exist only while a workload runs: libtpu publishes them from
+inside the process that owns the chips. plow-smi never opens a TPU itself. It
+loads `libtpu.so` with `dlopen` only once some process already holds a chip, and
+then prefers the exact library that process mapped (read through
+`/proc/<pid>/root`, so a virtualenv or another container is found and the SDK
+matches the runtime version). `TPU_LIBRARY_PATH` overrides the choice; otherwise
+`/lib`, `/usr/lib`, `/usr/local/lib` and system Python `dist-packages`/`site-packages`
+are tried. The binary itself links only glibc; libtpu is never a link-time
+dependency. Temperature, power and clocks are not published for TPUs and stay
+`N/A`.
+
+Values are attributed to the chips the workload holds, as the PCI `enable`
+counts and `/proc` show them: a workload given a subset (`TPU_VISIBLE_CHIPS`)
+fills only its chips, whether its chips report one value each or one per
+TensorCore (v2, v3, v4, v5p), and the other chips stay idle. When several
+workloads hold different chips, whose runtime answered cannot be known, so
+those chips say so instead of showing values. Values are never guessed onto a
+chip. On v2–v4 (the `accel` driver) another user's workload is invisible
+without root; setting `TPU_LIBRARY_PATH` lets plow-smi read it anyway.
+
+Whenever live values are missing, `plow-smi top` and `ctl list` say why: no
+workload is using the chip (read without privileges from the PCI `enable`
+count that `vfio-pci` keeps), the workload's process is not visible to this
+user, no usable `libtpu.so` was found, or the runtime metrics service did not
+answer. Loading libtpu does not change how plow-smi handles signals: libtpu's
+initialization ignores `SIGHUP` and installs its own handlers, and plow-smi
+restores those it changed afterwards (handlers the exporter registered
+meanwhile are kept), so closing the terminal still ends `top` and the exporter
+still shuts down gracefully. Loading never delays `top` or the exporter: chips
+show "waiting for the first TPU sample" until it is done; `ctl list` waits up
+to 15 s for it. `ctl capabilities` lists TPUs as read-only devices.
+
+Libraries found in a workload's memory maps or on disk are loaded only when
+the file and every directory above it are owned by root, the user running
+plow-smi or (under `sudo`) the invoking user, and writable by no one else
+(a per-user group, or a sticky directory such as `/tmp`, is fine), so a
+privileged monitor never runs code another user could have placed or swapped;
+`TPU_LIBRARY_PATH` is trusted as given. If metrics stay unavailable for
+30 s while a chip is held (a workload restarted with another libtpu), the SDK
+client is recreated from the current workload's library. The exporter reports
+each chip's state as `gpu_telemetry_state{...,state="idle"} 1`.
+
+> **Breaking change for TPU dashboards.** The earlier HTTP-scraping TPU
+> collector labelled series `vendor="tpu"` with uuid `tpu-<name>-chip-N` and
+> the chip id as `gpu_index`. TPUs now use `vendor="google"`, uuid
+> `TPU-<pci address>` and the host-wide device index shared with GPUs, and
+> no longer export power or temperature (the runtime does not publish them).
+> Update queries filtering on `vendor="tpu"`.
+
+```bash
+plow-smi                       # terminal monitor: TPU rows, duty cycle, HBM, status
+plow-smi ctl list              # chips, generation, HBM, and why values are missing
+plow-smi export --tpu          # Prometheus, vendor="google"
+```
+
+The monitor sizes every section from its content, so no rows are left blank:
+the CPU panel is a summary line plus every core as htop bars, compact
+`12 ▅▅▏  42` cells or a one-character heat map, whichever fits (`e` switches to
+full per-core bars); the memory panel is fitted to its lines; each GPU or TPU
+gets three lines (one when space is short); history charts take up to ten
+rows; and whatever remains shows the top processes, accelerator users first.
+On small terminals the charts go first, then the CPU grid scrolls, so every
+device stays visible.
+
 ### NixOS
 
 The NVIDIA driver must be enabled in your system configuration, otherwise there
@@ -293,6 +372,7 @@ traffic. The series, labels and example queries are in
 ## Features
 
 - Multi-vendor metrics: NVIDIA, AMD, Intel and Apple Silicon (util, memory, temp, power, clocks, fan)
+- Google Cloud TPU: every chip and its generation from PCI; duty cycle and HBM via runtime-loaded libtpu
 - Apple Silicon SoC telemetry: CPU/GPU/ANE power, per-cluster CPU tiers, sensors, unified memory (no sudo)
 - Runtime backend discovery (multiple vendors active at once)
 - Prometheus metrics with per-device labels
@@ -331,11 +411,9 @@ system temperature sensors refresh at most once per five seconds. Apple SoC
 telemetry retains its independent one-second sampler. The TUI refreshes its
 process table while the Processes tab is visible.
 
-Release builds use thin LTO, one codegen unit, and stripped symbols. Default
-builds omit TPU HTTP/TLS dependencies; enable TPU with
-`cargo build --release -p plows-cli --features tpu` or
-`cargo build --release -p plows-exporter --features tpu`. Explicit `--tpu` on a
-build without that feature returns an error.
+Release builds use thin LTO, one codegen unit, and stripped symbols. TPU
+support is part of every build (the `tpu` cargo feature remains as an alias of
+`gpu`) and adds no link-time dependency: libtpu is loaded at runtime.
 
 `plow-smi ctl` now also exposes `capabilities`, `apply`, and `cpu`, matching
 `plows-ctl`. Control JSON **contract version 2** makes capabilities and dry runs
@@ -359,4 +437,4 @@ PLOW_TEST_BIN_DIR=target/release python3 -m unittest discover -s scripts -p 'tes
 ```
 
 The hardware validator does not change clocks, power limits or CPU policies.
-AMD/Intel/TPU hardware requires separate validation on hosts with those devices.
+AMD/Intel hardware requires separate validation on hosts with those devices. TPU support was validated on a v6e-1 TPU VM with libtpu 0.0.17 and 0.0.54.

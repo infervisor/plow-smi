@@ -42,7 +42,7 @@ pub struct Config {
     #[arg(long)]
     pub system: bool,
 
-    /// Enable Google Cloud TPU metrics collection.
+    /// Enable Google Cloud TPU metrics (chips from PCI sysfs; live metrics via libtpu).
     #[arg(long)]
     pub tpu: bool,
 
@@ -100,9 +100,13 @@ impl Config {
         self.intel || self.all
     }
 
-    /// Returns true if any GPU vendor flag is enabled.
+    /// Returns true if any accelerator flag (GPU vendor or TPU) is enabled.
     pub fn gpu_enabled(&self) -> bool {
-        self.nvidia_enabled() || self.amd_enabled() || self.intel_enabled() || self.apple_enabled()
+        self.nvidia_enabled()
+            || self.amd_enabled()
+            || self.intel_enabled()
+            || self.apple_enabled()
+            || self.tpu_enabled()
     }
 
     /// Returns true if Apple Silicon collection is enabled.
@@ -139,7 +143,6 @@ impl Config {
     pub fn no_collectors_enabled(&self) -> bool {
         !self.gpu_enabled()
             && !self.system_enabled()
-            && !self.tpu_enabled()
             && !self.network_enabled()
             && !self.wireguard_enabled()
             && !self.probe_enabled()
@@ -156,6 +159,14 @@ mod tests {
         assert!(!apple.nvidia_enabled() && !apple.no_collectors_enabled());
         let all = Config::parse_from(["plows-exporter", "--all"]);
         assert!(all.apple_enabled() && all.intel_enabled());
+    }
+
+    #[test]
+    fn tpu_flag_enables_the_unified_accelerator_collector() {
+        let tpu = Config::parse_from(["plows-exporter", "--tpu"]);
+        assert!(tpu.tpu_enabled() && tpu.gpu_enabled());
+        assert!(!tpu.nvidia_enabled() && !tpu.no_collectors_enabled());
+        assert!(Config::parse_from(["plows-exporter", "--all"]).tpu_enabled());
     }
 }
 

@@ -19,6 +19,11 @@
 //! telemetry and controls through sysfs, so [`AmdBackend`] reads the driver
 //! directly (see [`amdgpu`]).
 //!
+//! Google Cloud TPUs are found the same way, from PCI sysfs (see [`tpu`]):
+//! chip count, generation and the processes using each chip need no library.
+//! Live metrics come from `libtpu.so`, loaded at runtime only once a workload
+//! holds a chip (see [`TpuBackend`]).
+//!
 //! # How loading works
 //!
 //! 1. [`ffi::dynlib::open_first`] tries a candidate list of sonames/paths.
@@ -67,6 +72,7 @@ pub mod ffi;
 pub mod loader;
 pub mod metrics;
 pub mod process;
+pub mod tpu;
 
 pub use control::PowerLimits;
 pub use device::{GpuDevice, Vendor};
@@ -77,4 +83,4 @@ pub use metrics::{
 };
 pub use process::GpuProcessInfo;
 
-pub use backend::{AmdBackend, AppleBackend, IntelBackend, NvidiaBackend};
+pub use backend::{AmdBackend, AppleBackend, IntelBackend, NvidiaBackend, TpuBackend};

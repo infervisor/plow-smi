@@ -10,8 +10,6 @@ pub struct GpuCollector {
     pub device_count: u32,
     /// Human-readable backend mix, e.g. `nvidia:1 amd:2`.
     pub backend_summary: String,
-    pub driver_version: String,
-    pub cuda_version: String,
     initialized: bool,
     runtime: tokio::runtime::Runtime,
 }
@@ -31,22 +29,16 @@ impl GpuCollector {
             Err(_) => (false, 0),
         };
 
-        let (backend_summary, driver_version, cuda_version) = if initialized {
-            (
-                inner.backend_summary(),
-                inner.driver_version().unwrap_or_else(|| "N/A".into()),
-                inner.cuda_version().unwrap_or_else(|| "N/A".into()),
-            )
+        let backend_summary = if initialized {
+            inner.backend_summary()
         } else {
-            (String::new(), "N/A".into(), "N/A".into())
+            String::new()
         };
 
         Self {
             inner,
             device_count,
             backend_summary,
-            driver_version,
-            cuda_version,
             initialized,
             runtime: rt,
         }
@@ -61,6 +53,12 @@ impl GpuCollector {
         self.runtime
             .block_on(self.inner.collect())
             .unwrap_or_default()
+    }
+
+    /// Driver or runtime-library version per vendor (libtpu appears once a
+    /// TPU workload runs).
+    pub fn versions(&self) -> Vec<(&'static str, String)> {
+        self.inner.backend_versions()
     }
 
     /// Collect GPU processes (NVML when available).

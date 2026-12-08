@@ -2,7 +2,7 @@
 
 use tracing::{info, warn};
 
-use crate::backend::{AmdBackend, IntelBackend, NvidiaBackend};
+use crate::backend::{AmdBackend, IntelBackend, NvidiaBackend, TpuBackend};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
 use crate::metrics::GpuBackend;
@@ -16,7 +16,7 @@ pub struct GpuManager {
 }
 
 impl GpuManager {
-    /// Probe NVIDIA → AMD → Intel independently and keep every success.
+    /// Probe NVIDIA → AMD → Intel → TPU (→ Apple) independently and keep every success.
     pub fn discover() -> Self {
         Self::discover_filtered(|_| true)
     }
@@ -70,6 +70,21 @@ impl GpuManager {
             }
         }
 
+        if allows(crate::Vendor::Google) {
+            match TpuBackend::try_load() {
+                Ok(b) => {
+                    info!(devices = b.device_count(), "Loaded TPU backend");
+                    backends.push(Box::new(b));
+                }
+                Err(GpuError::NoDevices(reason)) => {
+                    info!(%reason, "No TPU devices");
+                }
+                Err(e) => {
+                    warn!(error = %e, "TPU backend unavailable");
+                }
+            }
+        }
+
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if allows(crate::Vendor::Apple) {
             match crate::AppleBackend::try_load() {
@@ -115,6 +130,14 @@ impl GpuManager {
             out.extend(b.devices());
         }
         out
+    }
+
+    /// Wait (at most `timeout` per backend) for values sampled in the
+    /// background, for one-shot readers. See [`GpuBackend::wait_ready`].
+    pub fn wait_ready(&mut self, timeout: std::time::Duration) {
+        for b in &mut self.backends {
+            b.wait_ready(timeout);
+        }
     }
 
     /// Refresh live metrics on every backend.

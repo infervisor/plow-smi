@@ -37,8 +37,9 @@ pub struct ProcessEntry {
     pub name: String,
     pub cpu_percent: f32,
     pub mem_bytes: u64,
-    /// GPU index if it's a GPU process (None for CPU-only).
-    pub gpu_index: Option<u32>,
+    /// Devices (GPU or TPU indices) the process uses, ascending; empty for
+    /// CPU-only processes.
+    pub devices: Vec<u32>,
     /// GPU memory used (0 if not a GPU process).
     pub gpu_mem_bytes: u64,
     /// Process type: "CPU", "C" (compute), "G" (graphics), "C+G".
@@ -55,8 +56,8 @@ pub struct App {
     pub gpus: Vec<GpuSnapshot>,
     /// e.g. `nvidia:1 amd:2`
     pub backend_summary: String,
-    pub driver_version: String,
-    pub cuda_version: String,
+    /// Driver or runtime-library version per vendor, refreshed every tick.
+    pub versions: Vec<(&'static str, String)>,
     pub device_count: u32,
     pub selected_gpu: usize,
 
@@ -94,6 +95,8 @@ pub struct App {
     pub overview_focus: OverviewFocus,
     /// First visible row of the CPU panel.
     pub cpu_scroll: usize,
+    /// Classic per-core bars instead of the compact CPU grid.
+    pub cpu_expanded: bool,
     /// Largest useful `cpu_scroll`, recorded by the last draw.
     pub cpu_scroll_max: Cell<usize>,
 }
@@ -108,8 +111,7 @@ impl App {
         let system = sys_collector.collect();
         let device_count = gpu_collector.device_count;
         let backend_summary = gpu_collector.backend_summary.clone();
-        let driver_version = gpu_collector.driver_version.clone();
-        let cuda_version = gpu_collector.cuda_version.clone();
+        let versions = gpu_collector.versions();
 
         let mut sysinfo = System::new()?;
         sysinfo.refresh_cpu_usage();
@@ -134,8 +136,7 @@ impl App {
             gpus,
             system,
             backend_summary,
-            driver_version,
-            cuda_version,
+            versions,
             device_count,
             selected_gpu: 0,
             per_core_usage,
@@ -161,6 +162,7 @@ impl App {
             scroll_offset: 0,
             overview_focus: OverviewFocus::Gpu,
             cpu_scroll: 0,
+            cpu_expanded: false,
             cpu_scroll_max: Cell::new(0),
         })
     }
@@ -168,6 +170,7 @@ impl App {
     /// Refresh all metrics.
     pub fn tick(&mut self) {
         self.gpus = self.gpu_collector.collect();
+        self.versions = self.gpu_collector.versions();
         self.device_count = self.gpus.len() as u32;
         if self.selected_gpu >= self.gpus.len() && !self.gpus.is_empty() {
             self.selected_gpu = self.gpus.len() - 1;
@@ -220,7 +223,14 @@ impl App {
                 let util = gpu.gpu_utilization_percent.unwrap_or(0) as f64;
                 push_history(&mut self.gpu_util_history[i], util);
 
-                let mem_util = gpu.memory_utilization_percent.unwrap_or(0) as f64;
+                // Memory-controller busy where reported, else occupancy (TPU HBM).
+                let occupancy = match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
+                    (Some(used), Some(total)) if total > 0 => {
+                        Some((used as f64 / total as f64 * 100.0) as i64)
+                    }
+                    _ => None,
+                };
+                let mem_util = gpu.memory_utilization_percent.or(occupancy).unwrap_or(0) as f64;
                 push_history(&mut self.mem_util_history[i], mem_util);
 
                 let temp = gpu.temperature_celsius.unwrap_or(0) as f64;
@@ -298,7 +308,20 @@ impl App {
                 .with_memory(),
         );
 
+        // One row per process: a workload spread over eight chips lists
+        // them together (`0-7`) instead of filling eight rows.
         for gp in &gpu_procs {
+            if let Some(e) = entries
+                .iter_mut()
+                .find(|e: &&mut ProcessEntry| e.pid == gp.pid)
+            {
+                e.devices.push(gp.gpu_index);
+                e.gpu_mem_bytes += gp.gpu_memory_bytes;
+                if e.proc_type != gp.process_type {
+                    e.proc_type = "C+G".into();
+                }
+                continue;
+            }
             let (name, cpu, mem) = if let Some(proc) = self.sysinfo.process(Pid::from_u32(gp.pid)) {
                 (
                     proc.name().to_string_lossy().to_string(),
@@ -314,10 +337,14 @@ impl App {
                 name,
                 cpu_percent: cpu,
                 mem_bytes: mem,
-                gpu_index: Some(gp.gpu_index),
+                devices: vec![gp.gpu_index],
                 gpu_mem_bytes: gp.gpu_memory_bytes,
                 proc_type: gp.process_type.clone(),
             });
+        }
+        for e in &mut entries {
+            e.devices.sort_unstable();
+            e.devices.dedup();
         }
 
         // Top CPU processes (sorted by CPU%, top 30 non-GPU)
@@ -339,7 +366,7 @@ impl App {
             name: proc.name().to_string_lossy().into_owned(),
             cpu_percent: proc.cpu_usage(),
             mem_bytes: proc.memory(),
-            gpu_index: None,
+            devices: Vec::new(),
             gpu_mem_bytes: 0,
             proc_type: "CPU".into(),
         }));
@@ -347,7 +374,7 @@ impl App {
         // Sort final list: GPU processes at top (sorted by GPU mem), then CPU (sorted by CPU%)
         entries.sort_by(|a, b| {
             // GPU processes first
-            match (a.gpu_index.is_some(), b.gpu_index.is_some()) {
+            match (!a.devices.is_empty(), !b.devices.is_empty()) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
                 (true, true) => b.gpu_mem_bytes.cmp(&a.gpu_mem_bytes),

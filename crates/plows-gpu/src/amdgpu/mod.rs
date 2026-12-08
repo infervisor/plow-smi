@@ -515,6 +515,14 @@ pub(crate) mod tests {
             fs::read_to_string(self.root.join(rel)).unwrap()
         }
 
+        /// Create `rel` as a symlink to `target` (sysfs links, /proc fds).
+        #[cfg(unix)]
+        pub fn symlink(&self, rel: &str, target: &str) {
+            let p = self.root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, p).unwrap();
+        }
+
         /// An R9700-like GPU at `addr`, with hwmon and a KFD node.
         pub fn gpu(&self, addr: &str, node: u32, gpu_id: u32, unique_id: &str) {
             fs::create_dir_all(self.root.join("sys/bus/pci/drivers/amdgpu").join(addr)).unwrap();

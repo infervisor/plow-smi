@@ -1,7 +1,7 @@
 //! Vendor FFI symbol tables loaded via `libloading`.
 //!
 //! Unsafe code belongs only in this module tree. Higher layers consume the
-//! safe wrappers ([`nvml::NvmlApi`], [`levelzero::LevelZeroApi`]).
+//! safe wrappers ([`nvml::NvmlApi`], [`levelzero::LevelZeroApi`], `libtpu::LibtpuSdk`).
 //!
 //! ABI structs mirror vendor C headers; field-level rustdoc is intentionally
 //! omitted to avoid duplicating header commentary.
@@ -14,4 +14,11 @@
 pub(crate) mod apple;
 pub mod dynlib;
 pub mod levelzero;
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
+pub mod libtpu;
 pub mod nvml;

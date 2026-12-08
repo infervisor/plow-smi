@@ -1,4 +1,4 @@
-//! Unified GPU collector backed by `plows-gpu` (NVML / amdgpu sysfs / Level Zero).
+//! Unified GPU/TPU collector backed by `plows-gpu` (NVML / amdgpu sysfs / Level Zero / libtpu).
 
 use std::sync::Mutex;
 
@@ -20,6 +20,8 @@ pub struct VendorFilter {
     pub intel: bool,
     /// Include Apple Silicon devices.
     pub apple: bool,
+    /// Include Google Cloud TPU chips.
+    pub tpu: bool,
 }
 
 impl VendorFilter {
@@ -30,6 +32,7 @@ impl VendorFilter {
             amd: true,
             intel: true,
             apple: true,
+            tpu: true,
         }
     }
 
@@ -39,13 +42,14 @@ impl VendorFilter {
             Vendor::Amd => self.amd,
             Vendor::Intel => self.intel,
             Vendor::Apple => self.apple,
+            Vendor::Google => self.tpu,
             _ => false,
         }
     }
 
     /// Whether at least one vendor is enabled.
     pub fn any(self) -> bool {
-        self.nvidia || self.amd || self.intel || self.apple
+        self.nvidia || self.amd || self.intel || self.apple || self.tpu
     }
 }
 
@@ -88,6 +92,23 @@ impl GpuCollector {
     pub fn cuda_version(&self) -> Option<String> {
         let mgr = self.manager.as_ref()?.lock().ok()?;
         mgr.cuda_version()
+    }
+
+    /// Driver or runtime-library version per vendor that reports one, e.g.
+    /// `("nvidia", "550.54")` or `("google", "0.0.17")` for libtpu. Values can
+    /// appear after startup (libtpu loads once a workload runs).
+    pub fn backend_versions(&self) -> Vec<(&'static str, String)> {
+        let Some(manager) = &self.manager else {
+            return Vec::new();
+        };
+        let Ok(mgr) = manager.lock() else {
+            return Vec::new();
+        };
+        mgr.backends()
+            .iter()
+            .filter(|b| self.vendor_allowed(b.vendor()))
+            .filter_map(|b| Some((b.vendor().as_str(), b.driver_version()?)))
+            .collect()
     }
 
     /// GPU processes from backends that support process enumeration.
@@ -202,6 +223,8 @@ impl Collector for GpuCollector {
                 snap.temperature_celsius = m.temperature.map(|t| t as i64);
                 snap.fan_speed = m.fan_speed.map(|f| f as u32);
                 snap.soc = m.soc;
+                snap.notice = backend.telemetry_notice(id);
+                snap.state = backend.telemetry_state(id);
 
                 debug!(
                     index = snap.index,

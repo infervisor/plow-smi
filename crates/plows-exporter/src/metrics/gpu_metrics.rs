@@ -40,6 +40,9 @@ pub struct GpuMetrics {
     pub clock_memory_mhz: IntGaugeVec,
     pub temperature_celsius: IntGaugeVec,
     pub fan_speed: IntGaugeVec,
+    /// 1 for the device's current telemetry state (`state` label: `live`,
+    /// `idle`, `no lib`...), for backends that report one (TPUs).
+    pub telemetry_state: IntGaugeVec,
 }
 
 impl GpuMetrics {
@@ -71,6 +74,22 @@ impl GpuMetrics {
                 "gpu_fan_speed",
                 "GPU fan speed (percentage for NVIDIA, RPM for AMD)",
             ),
+            telemetry_state: {
+                let labels: Vec<&str> = GPU_LABELS.iter().copied().chain(["state"]).collect();
+                let gauge = IntGaugeVec::new(
+                    Opts::new(
+                        "gpu_telemetry_state",
+                        "1 for the device's telemetry state (live, idle, no lib, error...): \
+                         why live values are or are not present",
+                    ),
+                    &labels,
+                )
+                .expect("valid GPU metric");
+                REGISTRY
+                    .register(Box::new(gauge.clone()))
+                    .expect("unique GPU metric");
+                gauge
+            },
         }
     }
 }
@@ -112,6 +131,24 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
         }
     }
     previous.clear();
+    // One series per device, for its current state only: rebuilt each time.
+    GPU_METRICS.telemetry_state.reset();
+    for snap in snapshots {
+        if let Some(state) = snap.state {
+            let index = snap.index.to_string();
+            GPU_METRICS
+                .telemetry_state
+                .with_label_values(&[
+                    &*index,
+                    snap.vendor,
+                    &snap.hostname,
+                    &snap.brand,
+                    &snap.uuid,
+                    state,
+                ])
+                .set(1);
+        }
+    }
     for snap in snapshots {
         let index = snap.index.to_string();
         let labels = [

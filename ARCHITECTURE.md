@@ -20,6 +20,7 @@ flowchart TB
   subgraph so [Runtime shared libraries]
     NVML[libnvidia-ml.so.1]
     ZE[libze_loader.so]
+    TPU[libtpu.so]
   end
 
   subgraph kernel [Kernel driver ABI]
@@ -36,6 +37,8 @@ flowchart TB
   GPU -->|dlopen| NVML
   GPU -->|read/write files| AMDGPU
   GPU -->|dlopen| ZE
+  GPU -->|dlopen, once a workload holds a chip| TPU
+  GPU -->|read files| PCI[PCI sysfs / proc]
 ```
 
 ## Why runtime loading?
@@ -59,7 +62,27 @@ crates/plows-gpu/src/
   backend/           NvidiaBackend, AmdBackend, IntelBackend
   ffi/               dynlib + NVML / Level Zero ABI
   amdgpu/            amdgpu sysfs + hwmon, KFD topology/process VRAM, DRM fdinfo, pci.ids
+  tpu/               TPU chips and generation from PCI sysfs; holders and their libtpu from /proc
 ```
+
+**TPU:** chips are PCI functions with Google's vendor id, decoded into a
+generation without any library, so discovery covers any number of chips and
+mixed generations. Live metrics (duty cycle, HBM) only exist inside the
+workload's libtpu runtime, which publishes them on localhost; `ffi/libtpu.rs`
+reads them through libtpu's monitoring SDK C table (`GetLibtpuSdkApi`).
+`TpuBackend` owns a sampler thread like Apple's: it loads libtpu only once a
+process holds a chip, prefers the library that process mapped (so SDK and
+runtime versions match), and publishes immutable samples for `refresh()`. The
+SDK table has no public header; the 12-entry prefix every release shares is
+declared, and libtpu-allocated metrics are freed only after their layout is
+verified against the values libtpu returned. The module exists only on 64-bit
+little-endian glibc targets, the layout Google ships. Values map onto the
+chips the reading runtime holds (`metric_targets`, then `per_chip`); when
+holders with different chip sets make that ambiguous, nothing is attributed.
+The backend never blocks: `try_load` returns at once and
+`GpuBackend::wait_ready` lets one-shot callers (`ctl list`) wait for the first
+sample. Dropping it waits at most 2 s for the sampler, then detaches it, so a
+slow library call cannot hold up a terminal restore.
 
 **AMD without FFI:** NVIDIA's driver is closed, so NVML is the only way in. The
 `amdgpu` driver is open and publishes telemetry and controls as sysfs files, which
@@ -69,7 +92,7 @@ refresh is a handful of small file reads per GPU. All paths sit under a host roo
 (`PLOWS_HOST_ROOT`, default `/`), which also lets the unit tests run against a
 fake sysfs tree.
 
-**Discovery:** try NVIDIA, AMD, and Intel independently. Successes stay active together.
+**Discovery:** try NVIDIA, AMD, Intel and TPU independently. Successes stay active together.
 
 **Public surface:**
 
@@ -115,7 +138,7 @@ workers. The prober reads the WireGuard snapshot to find peer targets.
 
 ## Vendor filter (exporter)
 
-CLI flags `--nvidia`, `--amd`, `--intel`, `--apple`, `--all` map to `VendorFilter`.
+CLI flags `--nvidia`, `--amd`, `--intel`, `--apple`, `--tpu`, `--all` map to `VendorFilter`.
 Filtered discovery probes only selected vendors, avoiding unused sampler threads.
 
 ## Adding a vendor
