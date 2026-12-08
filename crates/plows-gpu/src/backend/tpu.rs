@@ -473,8 +473,15 @@ impl SamplerState {
             self.try_load(&scan.holders);
         }
         let Some(sdk) = &self.sdk else {
-            sample.status = Status::NoLibrary {
-                pids: scan.holders.iter().map(|h| h.pid).collect(),
+            sample.status = if probing {
+                // Only probing on the strength of TPU_LIBRARY_PATH: no
+                // workload is known to hold a chip, so this is not a
+                // missing library for one.
+                Status::Idle { uncertain }
+            } else {
+                Status::NoLibrary {
+                    pids: scan.holders.iter().map(|h| h.pid).collect(),
+                }
             };
             return sample;
         };

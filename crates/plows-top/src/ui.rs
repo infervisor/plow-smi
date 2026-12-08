@@ -253,7 +253,7 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
             .flat_map(|(_, spans)| spans.iter().map(|s| s.content.chars().count()))
             .sum();
         // "Plow-top " + "│ " before the first field, separators between.
-        9 + 2 + text + sep.chars().count() * fields.len().saturating_sub(1) + 1
+        10 + 2 + text + sep.chars().count() * fields.len().saturating_sub(1) + 1
     };
     while width(&fields) > area.width as usize {
         let Some(drop) = fields
@@ -1549,11 +1549,9 @@ fn draw_gpu_selector(frame: &mut Frame, app: &App, area: Rect) {
     // Tabs do not scroll: show the window of titles that fits around the
     // selection, and say how many are hidden on each side.
     let widths: Vec<usize> = titles.iter().map(|t| t.chars().count() + 1).collect();
-    let (start, end) = tab_window(
-        &widths,
-        (area.width as usize).saturating_sub(12),
-        app.selected_gpu,
-    );
+    // Borders, and room for both hidden-count markers ("‹12" + divider).
+    let room = (area.width as usize).saturating_sub(2 + 2 * 4);
+    let (start, end) = tab_window(&widths, room, app.selected_gpu);
     let mut shown: Vec<Line> = titles[start..end]
         .iter()
         .map(|t| Line::from(t.clone()))
@@ -1579,6 +1577,9 @@ fn draw_gpu_selector(frame: &mut Frame, app: &App, area: Rect) {
         .select(selected)
         .style(Style::default().fg(GRAY))
         .highlight_style(Style::default().fg(CYAN).bold())
+        // Titles carry their own spaces; no extra padding keeps each tab
+        // exactly its title plus the divider, as `tab_window` counts it.
+        .padding("", "")
         .divider(symbols::DOT);
 
     frame.render_widget(tabs, area);

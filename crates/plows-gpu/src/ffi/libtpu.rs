@@ -622,7 +622,8 @@ fn rodata(file: &mut std::fs::File) -> Option<(u64, u64)> {
     }
     let (shoff, shentsize) = (u64_at(&header, 0x28), u16_at(&header, 0x3a));
     let (shnum, shstrndx) = (u16_at(&header, 0x3c), u16_at(&header, 0x3e));
-    if shentsize < 64 || shnum == 0 || shstrndx >= shnum || shnum > 4096 {
+    // Real section headers are 64 bytes; bound a malformed file's read.
+    if !(64..=1024).contains(&shentsize) || shnum == 0 || shstrndx >= shnum || shnum > 4096 {
         return None;
     }
     let table = read_at(shoff, shentsize * shnum)?;
