@@ -205,7 +205,7 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
         Span::styled(
-            format!("{} GPU(s)", app.device_count),
+            device_count_label(&app.gpus),
             Style::default().fg(MAGENTA).bold(),
         ),
         Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
@@ -219,11 +219,7 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
         ),
         Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
         Span::styled(
-            if app.driver_version != "N/A" {
-                format!("NV {}", app.driver_version)
-            } else {
-                String::new()
-            },
+            versions_label(&app.versions),
             Style::default().fg(DARK_GRAY),
         ),
         Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
@@ -233,6 +229,33 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     let para = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(30, 30, 46)));
     frame.render_widget(para, area);
+}
+
+/// `2 GPU(s)`, `4 TPU(s)` or `2 GPU(s) · 4 TPU(s)`.
+fn device_count_label(gpus: &[plows_exporter::collector::GpuSnapshot]) -> String {
+    let tpus = gpus
+        .iter()
+        .filter(|g| device_kind(g.vendor) == "TPU")
+        .count();
+    let others = gpus.len() - tpus;
+    match (others, tpus) {
+        (_, 0) => format!("{others} GPU(s)"),
+        (0, _) => format!("{tpus} TPU(s)"),
+        _ => format!("{others} GPU(s) · {tpus} TPU(s)"),
+    }
+}
+
+/// Driver or runtime versions by vendor: `NV 550.54 · libtpu 0.0.17`.
+fn versions_label(versions: &[(&'static str, String)]) -> String {
+    versions
+        .iter()
+        .map(|(vendor, v)| match *vendor {
+            "nvidia" => format!("NV {v}"),
+            "google" => format!("libtpu {v}"),
+            other => format!("{other} {v}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 // ─── Tab Bar ────────────────────────────────────────────────────────────────
@@ -265,7 +288,7 @@ fn draw_overview(frame: &mut Frame, app: &App, area: Rect) {
     let gpu_full: u16 = app.gpus.iter().map(gpu_full_height).sum();
     let (system_height, history_height) = overview_heights(
         area.height,
-        cpu_section_height(app),
+        cpu_section_height(app, cpu_panel_width(area.width)),
         gpu_full,
         app.gpus.len() as u16,
     );
@@ -315,10 +338,30 @@ fn overview_heights(height: u16, cpu_natural: u16, gpu_full: u16, gpu_count: u16
     (system, history)
 }
 
-/// Calculate needed height for cpu section.
-fn cpu_section_height(app: &App) -> u16 {
-    let core_rows = (app.cpu_count as u16).div_ceil(2); // 2 columns
-    (core_rows + 2).max(MIN_SYSTEM_HEIGHT) // +2 for borders
+/// Share of the overview width given to the CPU panel (the rest is memory).
+const CPU_PANEL_PERCENT: u16 = 60;
+
+/// Width of the CPU panel for an overview `width` wide.
+fn cpu_panel_width(width: u16) -> u16 {
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(cpu_memory_split())
+        .split(Rect::new(0, 0, width, 1))[0]
+        .width
+}
+
+fn cpu_memory_split() -> [Constraint; 2] {
+    [
+        Constraint::Percentage(CPU_PANEL_PERCENT),
+        Constraint::Percentage(100 - CPU_PANEL_PERCENT),
+    ]
+}
+
+/// Height the CPU panel wants: borders, the summary line and its grid.
+fn cpu_section_height(app: &App, panel_width: u16) -> u16 {
+    let inner = panel_width.saturating_sub(2) as usize;
+    let grid = cpu_grid(app.per_core_usage.len(), inner, app.cpu_expanded);
+    (grid.rows as u16 + 3).max(MIN_SYSTEM_HEIGHT)
 }
 
 // ─── System Section (CPU bars + Memory/Swap/Disk) ───────────────────────────
@@ -326,87 +369,252 @@ fn cpu_section_height(app: &App) -> u16 {
 fn draw_system_section(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints(cpu_memory_split())
         .split(area);
 
     draw_cpu_bars(frame, app, chunks[0]);
     draw_memory_section(frame, app, chunks[1]);
 }
 
-/// Draw htop-style per-core CPU bars.
+/// How each core is drawn, from most to least detailed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpuCell {
+    /// `12[||||||      42.0%]`: htop's bar.
+    Bar,
+    /// `12 ▅▅▏  42`: a three-cell bar and the percentage.
+    Mini,
+    /// One colored block per core, its height the load; rows are labelled.
+    Heat,
+}
+
+impl CpuCell {
+    /// Columns one core needs.
+    fn width(self) -> usize {
+        match self {
+            Self::Bar => 18,
+            Self::Mini => 12,
+            Self::Heat => 2,
+        }
+    }
+}
+
+/// Grid rows the compact view aims for; more cores switch to a denser cell.
+const COMPACT_CPU_ROWS: usize = 8;
+
+/// Per-core layout: `cols` cores per row, `rows` rows in all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CpuGrid {
+    cell: CpuCell,
+    cols: usize,
+    rows: usize,
+}
+
+/// Pick the most detailed cell whose grid fits in [`COMPACT_CPU_ROWS`] rows of
+/// `width` columns, so the CPU panel stays a few lines tall at any core
+/// count. Expanded keeps htop's two-column bars, which scroll.
+fn cpu_grid(cores: usize, width: usize, expanded: bool) -> CpuGrid {
+    let cores = cores.max(1);
+    let grid = |cell: CpuCell| {
+        let usable = match cell {
+            // Heat rows start with the first core's number.
+            CpuCell::Heat => width.saturating_sub(heat_label_width(cores) + 1),
+            _ => width,
+        };
+        let cols = (usable / cell.width()).max(1);
+        CpuGrid {
+            cell,
+            cols,
+            rows: cores.div_ceil(cols),
+        }
+    };
+    if expanded {
+        let cols = 2.min((width / CpuCell::Bar.width()).max(1));
+        return CpuGrid {
+            cell: CpuCell::Bar,
+            cols,
+            rows: cores.div_ceil(cols),
+        };
+    }
+    [CpuCell::Bar, CpuCell::Mini]
+        .into_iter()
+        .map(grid)
+        .find(|g| g.rows <= COMPACT_CPU_ROWS)
+        .unwrap_or_else(|| grid(CpuCell::Heat))
+}
+
+fn heat_label_width(cores: usize) -> usize {
+    cores.saturating_sub(1).to_string().len().max(2)
+}
+
+/// Block whose height shows `percent`.
+fn heat_glyph(percent: f64) -> char {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let i = ((percent.clamp(0.0, 100.0) / 100.0) * 7.0).round() as usize;
+    LEVELS[i.min(7)]
+}
+
+/// `width` cells of eighth-blocks filled to `percent`.
+fn fine_bar(width: usize, percent: f64) -> String {
+    const PARTIAL: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let eighths = ((percent.clamp(0.0, 100.0) / 100.0) * (width * 8) as f64).round() as usize;
+    (0..width)
+        .map(|i| match eighths.saturating_sub(i * 8) {
+            n if n >= 8 => '█',
+            n => PARTIAL[n],
+        })
+        .collect()
+}
+
+/// Draw the CPU panel: a summary line, then every core in the densest grid
+/// that stays readable (see [`cpu_grid`]).
 fn draw_cpu_bars(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.overview_focus == OverviewFocus::Cpu;
     let block = panel_block(focused);
     let inner = block.inner(area);
-    let cores = app.per_core_usage.len();
+    let usage = &app.per_core_usage;
+    let cores = usage.len();
+    let grid = cpu_grid(cores, inner.width as usize, app.cpu_expanded);
 
-    // Column-major grid: as many columns as fit, scrolled by row.
-    let max_cols = (inner.width as usize / CPU_COL_MIN_WIDTH).max(1);
-    let rows_needed = cores.div_ceil(2).max(1);
-    let n_cols = if rows_needed <= inner.height as usize {
-        2
-    } else {
-        max_cols.max(2)
-    };
-    let total_rows = cores.div_ceil(n_cols).max(1);
-    let visible_rows = (inner.height as usize).min(total_rows);
-    let max_scroll = total_rows - visible_rows;
+    let visible_rows = (inner.height as usize).saturating_sub(1).min(grid.rows);
+    let max_scroll = grid.rows - visible_rows;
     app.cpu_scroll_max.set(max_scroll);
     let scroll = app.cpu_scroll.min(max_scroll);
 
-    let mut title = vec![Span::styled(" CPU ", Style::default().fg(GREEN).bold())];
+    let mut title = vec![
+        Span::styled(" CPU ", Style::default().fg(GREEN).bold()),
+        Span::styled(
+            if app.cpu_expanded {
+                "(e: compact) "
+            } else {
+                "(e: expand) "
+            },
+            Style::default().fg(DARK_GRAY),
+        ),
+    ];
     if max_scroll > 0 {
         title.push(Span::styled(
             format!(
                 "rows {}-{} of {} {} ",
                 scroll + 1,
                 scroll + visible_rows,
-                total_rows,
+                grid.rows,
                 if focused { "↑/↓" } else { "(c to scroll)" }
             ),
             Style::default().fg(GRAY),
         ));
     }
     frame.render_widget(block.title(Line::from(title)), area);
-
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(vec![Constraint::Ratio(1, n_cols as u32); n_cols])
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
         .split(inner);
+    frame.render_widget(
+        Paragraph::new(cpu_summary(usage, inner.width as usize)),
+        rows[0],
+    );
 
-    let label_width = cores.saturating_sub(1).to_string().len().max(2);
-    for (col_idx, col_area) in cols.iter().enumerate() {
-        // label + "[" + bar + "100.0%" + "]" + gap
-        let bar_width = (col_area.width as usize).saturating_sub(label_width + 9);
-        let first = col_idx * total_rows + scroll;
-        let last = (col_idx * total_rows + scroll + visible_rows).min((col_idx + 1) * total_rows);
-
-        let lines: Vec<Line> = (first..last.min(cores))
-            .map(|i| {
-                let usage = app.per_core_usage[i] as f64;
-                let (filled, empty) = htop_bar(bar_width, usage);
-                let color = pct_color(usage);
-                Line::from(vec![
-                    Span::styled(format!("{i:>label_width$}"), Style::default().fg(DARK_GRAY)),
-                    Span::styled("[", Style::default().fg(DARK_GRAY)),
-                    Span::styled(filled, Style::default().fg(color)),
-                    Span::styled(empty, Style::default().fg(DARK_GRAY)),
-                    Span::styled(format!("{usage:>5.1}%"), Style::default().fg(color)),
-                    Span::styled("]", Style::default().fg(DARK_GRAY)),
-                ])
-            })
-            .collect();
-
-        frame.render_widget(Paragraph::new(lines), *col_area);
-    }
+    // Row-major for the dense cells (cores read left to right); column-major
+    // for bars, as htop lays them out.
+    let label = heat_label_width(cores);
+    let lines: Vec<Line> = (scroll..scroll + visible_rows)
+        .map(|row| {
+            let cores_in_row: Vec<usize> = (0..grid.cols)
+                .map(|col| match grid.cell {
+                    CpuCell::Bar => col * grid.rows + row,
+                    _ => row * grid.cols + col,
+                })
+                .filter(|&i| i < cores)
+                .collect();
+            let mut spans = Vec::new();
+            if grid.cell == CpuCell::Heat {
+                if let Some(&first) = cores_in_row.first() {
+                    spans.push(Span::styled(
+                        format!("{first:>label$} "),
+                        Style::default().fg(DARK_GRAY),
+                    ));
+                }
+            }
+            let col_width = (inner.width as usize / grid.cols).max(grid.cell.width());
+            for i in cores_in_row {
+                spans.extend(cpu_cell(grid.cell, i, usage[i] as f64, label, col_width));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), rows[1]);
 }
 
-/// Narrowest CPU column worth drawing: `255[||||  12.3%] `.
-const CPU_COL_MIN_WIDTH: usize = 18;
+/// `avg[||||||      ] 12.3%  44 cores  busiest #22 100%`
+fn cpu_summary(usage: &[f32], width: usize) -> Line<'static> {
+    let avg = if usage.is_empty() {
+        0.0
+    } else {
+        usage.iter().map(|&u| u as f64).sum::<f64>() / usage.len() as f64
+    };
+    let busiest = usage
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, &u)| format!("  busiest #{i} {u:.0}%"))
+        .unwrap_or_default();
+    let tail = format!("  {} cores{busiest}", usage.len());
+    let bar_width = width.saturating_sub(3 + 2 + 6 + tail.chars().count());
+    let (filled, empty) = htop_bar(bar_width, avg);
+    Line::from(vec![
+        Span::styled("avg", Style::default().fg(GREEN).bold()),
+        Span::styled("[", Style::default().fg(DARK_GRAY)),
+        Span::styled(filled, Style::default().fg(pct_color(avg))),
+        Span::styled(empty, Style::default().fg(DARK_GRAY)),
+        Span::styled(format!("{avg:>5.1}%"), Style::default().fg(pct_color(avg))),
+        Span::styled("]", Style::default().fg(DARK_GRAY)),
+        Span::styled(tail, Style::default().fg(GRAY)),
+    ])
+}
+
+/// One core, `col_width` columns wide.
+fn cpu_cell(
+    cell: CpuCell,
+    core: usize,
+    usage: f64,
+    label: usize,
+    col_width: usize,
+) -> Vec<Span<'static>> {
+    let color = pct_color(usage);
+    match cell {
+        CpuCell::Bar => {
+            // label + "[" + bar + "100.0%" + "]" + gap
+            let (filled, empty) = htop_bar(col_width.saturating_sub(label + 9), usage);
+            vec![
+                Span::styled(format!("{core:>label$}"), Style::default().fg(DARK_GRAY)),
+                Span::styled("[", Style::default().fg(DARK_GRAY)),
+                Span::styled(filled, Style::default().fg(color)),
+                Span::styled(empty, Style::default().fg(DARK_GRAY)),
+                Span::styled(format!("{usage:>5.1}%"), Style::default().fg(color)),
+                Span::styled("] ", Style::default().fg(DARK_GRAY)),
+            ]
+        }
+        CpuCell::Mini => {
+            let pad = col_width.saturating_sub(label + 10);
+            vec![
+                Span::styled(format!("{core:>label$} "), Style::default().fg(DARK_GRAY)),
+                Span::styled(fine_bar(3, usage), Style::default().fg(color)),
+                Span::styled(
+                    format!("{:>4}{:pad$}", usage.round() as u32, ""),
+                    Style::default().fg(color),
+                ),
+                Span::raw(" "),
+            ]
+        }
+        CpuCell::Heat => vec![Span::styled(
+            format!("{} ", heat_glyph(usage)),
+            Style::default().fg(color),
+        )],
+    }
+}
 
 /// Bordered panel; the one ↑/↓ controls gets a highlighted border.
 fn panel_block(focused: bool) -> Block<'static> {
@@ -619,6 +827,58 @@ fn vendor_color(vendor: &str) -> Color {
     }
 }
 
+/// What a device is called: TPUs are not GPUs.
+fn device_kind(vendor: &str) -> &'static str {
+    if vendor == "google" {
+        "TPU"
+    } else {
+        "GPU"
+    }
+}
+
+/// Device memory label: TPUs carry HBM.
+fn memory_kind(vendor: &str) -> &'static str {
+    if vendor == "google" {
+        "HBM"
+    } else {
+        "MEM"
+    }
+}
+
+/// Utilization for a bar (0 when unknown) and its label (`N/A` when unknown,
+/// never a fabricated 0%).
+fn util_value(gpu: &plows_exporter::collector::GpuSnapshot) -> (f64, String) {
+    match gpu.gpu_utilization_percent {
+        Some(v) => {
+            let v = v.max(0) as f64;
+            (v, format!("{v:>5.1}%"))
+        }
+        None => (0.0, format!("{:>6}", "N/A")),
+    }
+}
+
+/// Memory fill for a bar and its `used/total` label. A known total with
+/// unknown use reads `N/A/32.0G`.
+fn memory_value(gpu: &plows_exporter::collector::GpuSnapshot) -> (f64, String) {
+    match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
+        (Some(used), Some(total)) if total > 0 => (
+            (used as f64 / total as f64) * 100.0,
+            format!("{}/{}", fmt_bytes(used), fmt_bytes(total)),
+        ),
+        (None, Some(total)) if total > 0 => (0.0, format!("N/A/{}", fmt_bytes(total))),
+        _ => (0.0, "N/A".to_string()),
+    }
+}
+
+/// TPU status after the name: the backend's notice, or that values are live.
+/// TPUs publish no temperature, power, fan or clocks, so those are not shown.
+fn tpu_status_span(gpu: &plows_exporter::collector::GpuSnapshot) -> Span<'static> {
+    match &gpu.notice {
+        Some(notice) => Span::styled(format!("⚠ {notice}"), Style::default().fg(YELLOW)),
+        None => Span::styled("live (libtpu)", Style::default().fg(GREEN)),
+    }
+}
+
 /// Draw a single-line GPU row: index, vendor, util bar, memory bar, temp, power.
 fn draw_gpu_compact_row(
     frame: &mut Frame,
@@ -628,25 +888,25 @@ fn draw_gpu_compact_row(
     area: Rect,
 ) {
     let selected = idx == app.selected_gpu;
-    let prefix = format!("{}GPU {idx:<2} ", if selected { "▶" } else { " " });
+    let kind = device_kind(gpu.vendor);
+    let prefix = format!("{}{kind} {idx:<2} ", if selected { "▶" } else { " " });
     let vendor_tag = format!("[{}] ", gpu.vendor.to_uppercase());
 
-    let util = gpu.gpu_utilization_percent.unwrap_or(0).max(0) as f64;
-    let util_text = format!("{util:>5.1}%");
-    let (mem_pct, mem_text) = match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
-        (Some(used), Some(total)) if total > 0 => (
-            (used as f64 / total as f64) * 100.0,
-            format!("{}/{}", fmt_bytes(used), fmt_bytes(total)),
-        ),
-        _ => (0.0, "N/A".to_string()),
-    };
+    let (util, util_text) = util_value(gpu);
+    let (mem_pct, mem_text) = memory_value(gpu);
 
-    let (temp_value, temp_fg) = temp_label(gpu.temperature_celsius);
-    let temp_text = format!(" {temp_value:>5}");
+    let (temp_value, mut temp_fg) = temp_label(gpu.temperature_celsius);
+    let mut temp_text = format!(" {temp_value:>5}");
     let power_label = gpu
         .power_usage_mw
         .map_or_else(|| "N/A".to_string(), |mw| format!("{}W", mw / 1000));
-    let power_text = format!(" {power_label:>5}");
+    let mut power_text = format!(" {power_label:>5}");
+    if kind == "TPU" {
+        // No temperature or power for TPUs; flag missing live data instead.
+        temp_text = format!(" {:>5}", if gpu.notice.is_some() { "⚠" } else { "" });
+        temp_fg = YELLOW;
+        power_text = format!(" {:>5}", if gpu.notice.is_some() { "idle" } else { "live" });
+    }
 
     // Split what's left between the two bars; each is `XXX[bar text]`.
     let fixed =
@@ -665,13 +925,13 @@ fn draw_gpu_compact_row(
                 .bold(),
         ),
         Span::styled(vendor_tag, Style::default().fg(vendor_color(gpu.vendor))),
-        Span::styled("GPU", Style::default().fg(GREEN)),
+        Span::styled(kind, Style::default().fg(GREEN)),
         Span::styled("[", Style::default().fg(DARK_GRAY)),
         Span::styled(util_filled, Style::default().fg(pct_color(util))),
         Span::styled(util_empty, Style::default().fg(DARK_GRAY)),
         Span::styled(util_text, Style::default().fg(pct_color(util))),
         Span::styled("] ", Style::default().fg(DARK_GRAY)),
-        Span::styled("MEM", Style::default().fg(BLUE)),
+        Span::styled(memory_kind(gpu.vendor), Style::default().fg(BLUE)),
         Span::styled("[", Style::default().fg(DARK_GRAY)),
         Span::styled(mem_filled, Style::default().fg(pct_color(mem_pct))),
         Span::styled(mem_empty, Style::default().fg(DARK_GRAY)),
@@ -719,11 +979,12 @@ fn draw_gpu_row(
     let fan = gpu.fan_speed;
     let selected_marker = if idx == app.selected_gpu { "▶" } else { " " };
     let vendor_tag = format!("[{}]", gpu.vendor.to_uppercase());
+    let kind = device_kind(gpu.vendor);
 
-    // Row 1: GPU name + key stats
-    let name_line = Line::from(vec![
+    // Row 1: name + key stats
+    let mut name_spans = vec![
         Span::styled(
-            format!("{selected_marker}GPU {idx}"),
+            format!("{selected_marker}{kind} {idx}"),
             Style::default()
                 .fg(if idx == app.selected_gpu { CYAN } else { WHITE })
                 .bold(),
@@ -731,60 +992,64 @@ fn draw_gpu_row(
         Span::styled(" ", Style::default()),
         Span::styled(vendor_tag, Style::default().fg(vendor_color(gpu.vendor))),
         Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(truncate_str(&gpu.brand, 24), Style::default().fg(WHITE)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(temp_text, Style::default().fg(temp_fg)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(power_text, Style::default().fg(YELLOW)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        match fan {
-            Some(f) if gpu.vendor == "amd" => {
-                Span::styled(format!("Fan:{f}rpm"), Style::default().fg(CYAN))
-            }
-            Some(f) => Span::styled(format!("Fan:{f}%"), Style::default().fg(CYAN)),
-            None => Span::styled("Fan:N/A", Style::default().fg(DARK_GRAY)),
-        },
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(
-            format!(
-                "{}/{}",
-                mhz_label(gpu.clock_core_mhz, ""),
-                mhz_label(gpu.clock_memory_mhz, "")
+    ];
+    let name_line = if kind == "TPU" {
+        name_spans.push(Span::styled(gpu.brand.clone(), Style::default().fg(WHITE)));
+        name_spans.push(Span::styled(" │ ", Style::default().fg(DARK_GRAY)));
+        name_spans.push(tpu_status_span(gpu));
+        Line::from(name_spans)
+    } else {
+        name_spans.extend([
+            Span::styled(truncate_str(&gpu.brand, 24), Style::default().fg(WHITE)),
+            Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
+            Span::styled(temp_text, Style::default().fg(temp_fg)),
+            Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
+            Span::styled(power_text, Style::default().fg(YELLOW)),
+            Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
+            match fan {
+                Some(f) if gpu.vendor == "amd" => {
+                    Span::styled(format!("Fan:{f}rpm"), Style::default().fg(CYAN))
+                }
+                Some(f) => Span::styled(format!("Fan:{f}%"), Style::default().fg(CYAN)),
+                None => Span::styled("Fan:N/A", Style::default().fg(DARK_GRAY)),
+            },
+            Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
+            Span::styled(
+                format!(
+                    "{}/{}",
+                    mhz_label(gpu.clock_core_mhz, ""),
+                    mhz_label(gpu.clock_memory_mhz, "")
+                ),
+                Style::default().fg(DARK_GRAY),
             ),
-            Style::default().fg(DARK_GRAY),
-        ),
-    ]);
+        ]);
+        Line::from(name_spans)
+    };
     frame.render_widget(Paragraph::new(name_line), rows[0]);
 
-    // Row 2: GPU utilization bar
-    let gpu_util = gpu.gpu_utilization_percent.unwrap_or(0).max(0) as f64;
+    // Row 2: utilization bar
+    let (gpu_util, util_text) = util_value(gpu);
     let bar_width = (rows[1].width as usize).saturating_sub(14);
     let (filled, empty) = htop_bar(bar_width, gpu_util);
     let util_line = Line::from(vec![
-        Span::styled(" GPU", Style::default().fg(GREEN)),
+        Span::styled(format!(" {kind}"), Style::default().fg(GREEN)),
         Span::styled("[", Style::default().fg(DARK_GRAY)),
         Span::styled(filled, Style::default().fg(pct_color(gpu_util))),
         Span::styled(empty, Style::default().fg(DARK_GRAY)),
-        Span::styled(
-            format!("{:>5.1}%", gpu_util),
-            Style::default().fg(pct_color(gpu_util)),
-        ),
+        Span::styled(util_text, Style::default().fg(pct_color(gpu_util))),
         Span::styled("]", Style::default().fg(DARK_GRAY)),
     ]);
     frame.render_widget(Paragraph::new(util_line), rows[1]);
 
     // Row 3: Memory bar
-    let (mem_pct, mem_text) = match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
-        (Some(used), Some(total)) if total > 0 => (
-            (used as f64 / total as f64) * 100.0,
-            format!("{}/{}", fmt_bytes(used), fmt_bytes(total)),
-        ),
-        _ => (0.0, "N/A".to_string()),
-    };
+    let (mem_pct, mem_text) = memory_value(gpu);
     let mem_bar_width = (rows[2].width as usize).saturating_sub(6 + mem_text.len());
     let (filled, empty) = htop_bar(mem_bar_width, mem_pct);
     let mem_line = Line::from(vec![
-        Span::styled(" MEM", Style::default().fg(BLUE)),
+        Span::styled(
+            format!(" {}", memory_kind(gpu.vendor)),
+            Style::default().fg(BLUE),
+        ),
         Span::styled("[", Style::default().fg(DARK_GRAY)),
         Span::styled(filled, Style::default().fg(pct_color(mem_pct))),
         Span::styled(empty, Style::default().fg(DARK_GRAY)),
@@ -984,13 +1249,18 @@ fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
     // Key metrics panel
     draw_gpu_metrics(frame, gpu, chunks[1]);
 
-    // GPU utilization gauge
-    let gpu_util = gpu.gpu_utilization_percent.unwrap_or(0).max(0) as u16;
+    // Utilization gauge (duty cycle for TPUs)
+    let tpu = device_kind(gpu.vendor) == "TPU";
+    let gpu_util = gpu.gpu_utilization_percent.map(|v| v.max(0) as u16);
     let gpu_gauge = Gauge::default()
         .block(
             Block::default()
                 .title(Span::styled(
-                    " GPU Utilization ",
+                    if tpu {
+                        " TPU Duty Cycle "
+                    } else {
+                        " GPU Utilization "
+                    },
                     Style::default().fg(GREEN),
                 ))
                 .borders(Borders::ALL)
@@ -998,11 +1268,11 @@ fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
         )
         .gauge_style(
             Style::default()
-                .fg(pct_color(gpu_util as f64))
+                .fg(pct_color(gpu_util.unwrap_or(0) as f64))
                 .add_modifier(Modifier::BOLD),
         )
-        .percent(gpu_util.min(100))
-        .label(format!("{}%", gpu_util));
+        .percent(gpu_util.unwrap_or(0).min(100))
+        .label(gpu_util.map_or_else(|| "N/A".to_string(), |u| format!("{u}%")));
     frame.render_widget(gpu_gauge, chunks[2]);
 
     // Memory gauge
@@ -1019,12 +1289,16 @@ fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             )
         }
+        (None, Some(total)) if total > 0 => (0, format!("N/A / {}", fmt_bytes_long(total))),
         _ => (0, "N/A".to_string()),
     };
     let mem_gauge = Gauge::default()
         .block(
             Block::default()
-                .title(Span::styled(" VRAM ", Style::default().fg(BLUE)))
+                .title(Span::styled(
+                    if tpu { " HBM " } else { " VRAM " },
+                    Style::default().fg(BLUE),
+                ))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(DARK_GRAY)),
         )
@@ -1047,6 +1321,10 @@ fn draw_gpu_selector(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, g)| {
+            if device_kind(g.vendor) == "TPU" {
+                let state = if g.notice.is_some() { "⚠" } else { "live" };
+                return Line::from(format!(" TPU{i} [{}] {state} ", g.vendor));
+            }
             let (temp, _) = temp_label(g.temperature_celsius);
             Line::from(format!(" GPU{i} [{}] {temp} ", g.vendor))
         })
@@ -1080,14 +1358,39 @@ fn draw_gpu_metrics(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnaps
         (None, None) => "N/A".to_string(),
     };
     let fan = gpu.fan_speed;
+    let name = Line::from(vec![
+        Span::styled(" Name: ", Style::default().fg(DARK_GRAY)),
+        Span::styled(&gpu.brand, Style::default().fg(WHITE).bold()),
+        Span::styled("    UUID: ", Style::default().fg(DARK_GRAY)),
+        Span::styled(truncate_str(&gpu.uuid, 36), Style::default().fg(DARK_GRAY)),
+    ]);
+    let kind = device_kind(gpu.vendor);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DARK_GRAY))
+        .title(Span::styled(
+            format!(" {kind} {} [{}] ", gpu.index, gpu.vendor),
+            Style::default().fg(MAGENTA).bold(),
+        ));
+
+    if kind == "TPU" {
+        let lines = vec![
+            name,
+            Line::from(vec![
+                Span::styled(" Status: ", Style::default().fg(DARK_GRAY)),
+                tpu_status_span(gpu),
+            ]),
+            Line::from(Span::styled(
+                " Temperature, power, fan and clocks are not published for TPUs",
+                Style::default().fg(DARK_GRAY),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
 
     let lines = vec![
-        Line::from(vec![
-            Span::styled(" Name: ", Style::default().fg(DARK_GRAY)),
-            Span::styled(&gpu.brand, Style::default().fg(WHITE).bold()),
-            Span::styled("    UUID: ", Style::default().fg(DARK_GRAY)),
-            Span::styled(truncate_str(&gpu.uuid, 36), Style::default().fg(DARK_GRAY)),
-        ]),
+        name,
         Line::from(vec![
             Span::styled(" Temp: ", Style::default().fg(DARK_GRAY)),
             Span::styled(temp_text, Style::default().fg(temp_fg).bold()),
@@ -1108,30 +1411,25 @@ fn draw_gpu_metrics(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnaps
         ]),
     ];
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(DARK_GRAY))
-        .title(Span::styled(
-            format!(" GPU {} [{}] ", gpu.index, gpu.vendor),
-            Style::default().fg(MAGENTA).bold(),
-        ));
-
     let para = Paragraph::new(lines).block(block);
     frame.render_widget(para, area);
 }
 
 fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
+    let idx = app.selected_gpu;
+    // TPUs publish no temperature or power: their two charts would stay empty.
+    let tpu = app
+        .gpus
+        .get(idx)
+        .is_some_and(|g| device_kind(g.vendor) == "TPU");
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ])
+        .constraints(if tpu {
+            vec![Constraint::Percentage(50), Constraint::Percentage(50)]
+        } else {
+            vec![Constraint::Percentage(25); 4]
+        })
         .split(area);
-
-    let idx = app.selected_gpu;
 
     // GPU Util
     if idx < app.gpu_util_history.len() {
@@ -1142,7 +1440,10 @@ fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
         let sparkline = Sparkline::default()
             .block(
                 Block::default()
-                    .title(Span::styled(" Util% ", Style::default().fg(GREEN)))
+                    .title(Span::styled(
+                        if tpu { " Duty% " } else { " Util% " },
+                        Style::default().fg(GREEN),
+                    ))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(DARK_GRAY)),
             )
@@ -1161,7 +1462,10 @@ fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
         let sparkline = Sparkline::default()
             .block(
                 Block::default()
-                    .title(Span::styled(" VRAM% ", Style::default().fg(BLUE)))
+                    .title(Span::styled(
+                        if tpu { " HBM% " } else { " VRAM% " },
+                        Style::default().fg(BLUE),
+                    ))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(DARK_GRAY)),
             )
@@ -1172,7 +1476,7 @@ fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Temperature
-    if idx < app.gpu_temp_history.len() {
+    if !tpu && idx < app.gpu_temp_history.len() {
         let data: Vec<u64> = app.gpu_temp_history[idx]
             .iter()
             .map(|v| *v as u64)
@@ -1191,7 +1495,7 @@ fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Power
-    if idx < app.gpu_power_history.len() {
+    if !tpu && idx < app.gpu_power_history.len() {
         let data: Vec<u64> = app.gpu_power_history[idx]
             .iter()
             .map(|v| *v as u64)
@@ -1359,7 +1663,7 @@ fn draw_footer(frame: &mut Frame, _app: &App, area: Rect) {
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
     let popup_width = 50u16.min(area.width.saturating_sub(4));
-    let popup_height = 17u16.min(area.height.saturating_sub(4));
+    let popup_height = 18u16.min(area.height.saturating_sub(4));
     let popup_area = centered_rect(popup_width, popup_height, area);
 
     frame.render_widget(Clear, popup_area);
@@ -1398,6 +1702,10 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
         Line::from(vec![
             Span::styled("  c / g       ", Style::default().fg(BLUE).bold()),
             Span::styled("Focus CPU / GPU panel", Style::default().fg(WHITE)),
+        ]),
+        Line::from(vec![
+            Span::styled("  e           ", Style::default().fg(BLUE).bold()),
+            Span::styled("Expand / compact CPU cores", Style::default().fg(WHITE)),
         ]),
         Line::from(""),
         Line::from(vec![Span::styled(
@@ -1531,8 +1839,111 @@ mod apple_tests {
 }
 
 #[cfg(test)]
+mod tpu_tests {
+    use super::*;
+    use plows_exporter::collector::GpuSnapshot;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn tpu(notice: Option<&str>) -> GpuSnapshot {
+        let mut g = GpuSnapshot::new(
+            0,
+            "google",
+            "host".into(),
+            "Google TPU v6e (Trillium)".into(),
+            "TPU-0000:00:04.0".into(),
+        );
+        g.memory_total_bytes = Some(32 << 30);
+        g.notice = notice.map(str::to_string);
+        g
+    }
+
+    fn render(gpu: &GpuSnapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(110, 5)).unwrap();
+        terminal
+            .draw(|frame| draw_gpu_metrics(frame, gpu, frame.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn idle_tpu_explains_missing_values_instead_of_showing_zero() {
+        let idle = tpu(Some("idle: no workload holds this TPU"));
+        let text = render(&idle);
+        assert!(text.contains("TPU 0 [google]"), "{text}");
+        assert!(
+            text.contains("⚠ idle: no workload holds this TPU"),
+            "{text}"
+        );
+        assert!(text.contains("not published for TPUs"), "{text}");
+        assert!(!text.contains("Temp:") && !text.contains("Fan:"), "{text}");
+
+        assert_eq!(util_value(&idle).1.trim(), "N/A");
+        assert_eq!(memory_value(&idle).1, "N/A/32.0G");
+    }
+
+    #[test]
+    fn live_tpu_shows_duty_cycle_and_hbm() {
+        let mut live = tpu(None);
+        live.gpu_utilization_percent = Some(99);
+        live.memory_used_bytes = Some(8 << 30);
+        assert!(render(&live).contains("live (libtpu)"));
+        assert_eq!(util_value(&live), (99.0, " 99.0%".into()));
+        assert_eq!(memory_value(&live), (25.0, "8.0G/32.0G".into()));
+    }
+
+    #[test]
+    fn header_counts_tpus_and_names_versions() {
+        let gpu = GpuSnapshot::new(0, "nvidia", "h".into(), "x".into(), "u".into());
+        assert_eq!(device_count_label(&[tpu(None), tpu(None)]), "2 TPU(s)");
+        assert_eq!(device_count_label(std::slice::from_ref(&gpu)), "1 GPU(s)");
+        assert_eq!(device_count_label(&[gpu, tpu(None)]), "1 GPU(s) · 1 TPU(s)");
+        assert_eq!(
+            versions_label(&[("nvidia", "550.54".into()), ("google", "0.0.17".into())]),
+            "NV 550.54 · libtpu 0.0.17"
+        );
+    }
+}
+
+#[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn cpu_grid_stays_compact_at_any_core_count() {
+        // Few cores: htop bars, several per row.
+        let g = cpu_grid(8, 94, false);
+        assert_eq!((g.cell, g.cols, g.rows), (CpuCell::Bar, 5, 2));
+        // 44 cores, 160-column terminal: labelled mini bars in seven rows.
+        let g = cpu_grid(44, 94, false);
+        assert_eq!((g.cell, g.cols, g.rows), (CpuCell::Mini, 7, 7));
+        // A narrow terminal falls back to the heat map.
+        assert_eq!(cpu_grid(44, 58, false).cell, CpuCell::Heat);
+        // 256 cores: one block per core, still a handful of rows.
+        let g = cpu_grid(256, 94, false);
+        assert_eq!(g.cell, CpuCell::Heat);
+        assert!(g.rows <= COMPACT_CPU_ROWS, "{g:?}");
+        // Expanded: classic two-column bars that scroll.
+        let g = cpu_grid(44, 94, true);
+        assert_eq!((g.cell, g.cols, g.rows), (CpuCell::Bar, 2, 22));
+        // Degenerate widths never divide by zero.
+        assert_eq!(cpu_grid(4, 0, false).cols, 1);
+    }
+
+    #[test]
+    fn dense_cells_scale_with_load() {
+        assert_eq!(fine_bar(3, 0.0), "   ");
+        assert_eq!(fine_bar(3, 50.0), "█▌ ");
+        assert_eq!(fine_bar(3, 100.0), "███");
+        assert_eq!(heat_glyph(0.0), '▁');
+        assert_eq!(heat_glyph(100.0), '█');
+        assert_eq!(heat_glyph(150.0), '█');
+    }
 
     #[test]
     fn many_core_box_keeps_all_gpus_visible_in_small_terminal() {

@@ -163,6 +163,14 @@ pub trait GpuBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Why some live values of device `id` are missing, when the backend
+    /// knows (for example, a TPU with no workload running). `None` when the
+    /// device reports everything it can.
+    fn telemetry_notice(&self, id: usize) -> Option<String> {
+        let _ = id;
+        None
+    }
+
     /// SoC telemetry when this GPU shares a package with CPU/neural engines.
     fn soc_metrics(&self, _id: usize) -> Option<SocMetrics> {
         None

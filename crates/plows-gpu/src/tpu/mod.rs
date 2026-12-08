@@ -189,26 +189,59 @@ fn probe(dir: &Path, addr: &str) -> Option<Chip> {
     })
 }
 
+/// Whether a workload has the chip open, read without privileges.
+///
+/// `vfio-pci` enables the PCI device only while a user holds its group open,
+/// so its world-readable `enable` count answers this even when the holder is
+/// another user's process that `/proc` hides. `None` for other drivers, which
+/// keep their device enabled.
+pub fn in_use(root: &Path, chip: &Chip) -> Option<bool> {
+    if chip.driver.as_deref() != Some("vfio-pci") {
+        return None;
+    }
+    let dir = root.join("sys/bus/pci/devices").join(&chip.pci_addr);
+    read_trim(&dir.join("enable"))?
+        .parse::<u32>()
+        .ok()
+        .map(|n| n > 0)
+}
+
 /// Processes holding any chip open, by pid. Other users' fd tables are
 /// unreadable without privileges, so their workloads are skipped quietly.
 pub fn holders(root: &Path, chips: &[Chip]) -> Vec<Holder> {
+    scan_holders(root, chips).holders
+}
+
+/// The result of a `/proc` scan for chip holders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HolderScan {
+    /// Processes holding a chip, by pid.
+    pub holders: Vec<Holder>,
+    /// Processes whose fd table could not be read (other users' processes
+    /// when not root), any of which might hold a chip.
+    pub unreadable: usize,
+}
+
+/// Like [`holders`], also counting processes that could not be inspected.
+pub fn scan_holders(root: &Path, chips: &[Chip]) -> HolderScan {
     let by_node: HashMap<&str, usize> = chips
         .iter()
         .enumerate()
         .flat_map(|(i, c)| c.dev_nodes.iter().map(move |n| (n.as_str(), i)))
         .collect();
+    let mut scan = HolderScan::default();
     if by_node.is_empty() {
-        return Vec::new();
+        return scan;
     }
     let Ok(procs) = fs::read_dir(root.join("proc")) else {
-        return Vec::new();
+        return scan;
     };
-    let mut out = Vec::new();
     for entry in procs.filter_map(|e| e.ok()) {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
         let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            scan.unreadable += 1;
             continue;
         };
         let held: BTreeSet<usize> = fds
@@ -216,14 +249,14 @@ pub fn holders(root: &Path, chips: &[Chip]) -> Vec<Holder> {
             .filter_map(|target| by_node.get(target.to_str()?).copied())
             .collect();
         if !held.is_empty() {
-            out.push(Holder {
+            scan.holders.push(Holder {
                 pid,
                 chips: held.into_iter().collect(),
             });
         }
     }
-    out.sort_by_key(|h| h.pid);
-    out
+    scan.holders.sort_by_key(|h| h.pid);
+    scan
 }
 
 /// The `libtpu.so` a process has mapped, as a path openable from here:
@@ -273,6 +306,7 @@ pub(crate) mod tests {
             ("subsystem_device", "0x00d1"),
             ("class", "0x120000"),
             ("numa_node", "0"),
+            ("enable", "0"),
         ] {
             host.write(&format!("{d}/{f}"), &format!("{v}\n"));
         }
@@ -336,6 +370,12 @@ pub(crate) mod tests {
         assert_eq!(chips[0].numa_node, Some(0));
         assert_eq!(chips[2].generation, Generation::V4);
         assert_eq!(chips[2].dev_nodes, ["/dev/accel1"]);
+
+        assert_eq!(in_use(&host.root, &chips[0]), Some(false));
+        host.write("sys/bus/pci/devices/0000:00:05.0/enable", "1\n");
+        assert_eq!(in_use(&host.root, &chips[0]), Some(true));
+        // The accel driver keeps its device enabled: no answer from sysfs.
+        assert_eq!(in_use(&host.root, &chips[2]), None);
     }
 
     #[test]

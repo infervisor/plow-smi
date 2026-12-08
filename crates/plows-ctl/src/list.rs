@@ -15,11 +15,15 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
     mgr.refresh_all();
 
     let mut entries = Vec::new();
+    let mut notices: Vec<(u32, String)> = Vec::new();
     let mut global = 0u32;
     for backend in mgr.backends() {
         let vendor = backend.vendor().as_str();
         for (id, device) in backend.devices().into_iter().enumerate() {
             let m = backend.snapshot(id).unwrap_or_default();
+            if let Some(notice) = backend.telemetry_notice(id) {
+                notices.push((global, notice));
+            }
             entries.push((
                 vendor,
                 GpuListEntry {
@@ -48,6 +52,10 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
             let json: Vec<_> = entries
                 .iter()
                 .map(|(vendor, e)| {
+                    let notice = notices
+                        .iter()
+                        .find(|(i, _)| *i == e.index)
+                        .map(|(_, n)| n.as_str());
                     serde_json::json!({
                         "index": e.index,
                         "vendor": vendor,
@@ -58,6 +66,7 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
                         "power_limit_w": e.power_limit_w,
                         "memory_used": e.memory_used,
                         "memory_total": e.memory_total,
+                        "notice": notice,
                     })
                 })
                 .collect();
@@ -66,7 +75,7 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
         OutputFormat::Text => {
             println!(
                 "{}",
-                format!("{} GPU(s) across all vendors", entries.len()).green()
+                format!("{} device(s) across all vendors", entries.len()).green()
             );
             println!("{}", "─".repeat(90));
             println!(
@@ -89,6 +98,9 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
                     e.power_cell(),
                     e.memory_cell(),
                 );
+            }
+            for (index, notice) in &notices {
+                println!("{}", format!("  {index}: ⚠ {notice}").yellow());
             }
         }
     }

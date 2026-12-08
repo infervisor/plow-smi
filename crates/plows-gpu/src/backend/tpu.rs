@@ -50,9 +50,32 @@ struct ChipSample {
     hbm_total: Option<u64>,
 }
 
+/// Why live values are, or are not, available on this host.
+#[derive(Debug, Clone, Default, PartialEq)]
+enum Status {
+    /// No sample yet, or the last one is stale.
+    #[default]
+    Starting,
+    /// No workload uses a chip. `uncertain` when that rests on a `/proc`
+    /// scan that could not inspect every process.
+    Idle { uncertain: bool },
+    /// A workload holds a chip but no usable libtpu was found. `pids` is
+    /// empty when the holder is not visible to this user.
+    NoLibrary { pids: Vec<u32> },
+    /// libtpu loaded but its runtime metrics could not be read.
+    Unavailable(String),
+    /// Metrics are being read.
+    Live,
+    /// This build cannot load libtpu.
+    Unsupported,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Sample {
     chips: Vec<ChipSample>,
+    /// Whether some process holds each chip.
+    held: Vec<bool>,
+    status: Status,
     libtpu_version: Option<String>,
 }
 
@@ -93,11 +116,19 @@ impl TpuBackend {
         let identities = chips.iter().enumerate().map(identity).collect();
         let latest: Published = Arc::new(Mutex::new(None));
         let sampler = start_sampler(root.clone(), chips.clone(), Arc::clone(&latest))?;
+        let current = Sample {
+            status: if sampler.is_some() {
+                Status::Starting
+            } else {
+                Status::Unsupported
+            },
+            ..Sample::default()
+        };
         let mut backend = Self {
             root,
             chips,
             identities,
-            current: Arc::new(Sample::default()),
+            current: Arc::new(current),
             latest,
             _sampler: sampler,
         };
@@ -147,7 +178,11 @@ impl GpuBackend for TpuBackend {
                 .filter(|(at, _)| at.elapsed() < STALE_AFTER)
                 .map(|(_, s)| Arc::clone(s))
         });
-        self.current = fresh.unwrap_or_default();
+        if let Some(fresh) = fresh {
+            self.current = fresh;
+        } else if self._sampler.is_some() {
+            self.current = Arc::new(Sample::default());
+        }
     }
 
     /// Duty cycle: the share of time the TensorCores were executing.
@@ -189,6 +224,41 @@ impl GpuBackend for TpuBackend {
     /// libtpu release of the loaded monitoring library.
     fn driver_version(&self) -> Option<String> {
         self.current.libtpu_version.clone()
+    }
+
+    fn telemetry_notice(&self, id: usize) -> Option<String> {
+        if id >= self.chips.len() {
+            return None;
+        }
+        let live = self
+            .chip(id)
+            .is_some_and(|c| c.duty_cycle.is_some() || c.hbm_used.is_some());
+        if live {
+            return None;
+        }
+        Some(match &self.current.status {
+            Status::Starting => "waiting for the first TPU sample".into(),
+            Status::Idle { uncertain: false } => {
+                "idle: no workload is using this TPU; live metrics appear while one runs".into()
+            }
+            Status::Idle { uncertain: true } => "no visible workload holds this TPU \
+                 (other users' processes need root to inspect)"
+                .into(),
+            Status::NoLibrary { pids } if pids.is_empty() => format!(
+                "a workload holds the TPU but its process is not visible and no libtpu.so \
+                 was found; set {LIBTPU_PATH_ENV} or run as root"
+            ),
+            Status::NoLibrary { pids } => format!(
+                "workload {} holds the TPU but no usable libtpu.so was found; set {LIBTPU_PATH_ENV}",
+                pid_list(pids)
+            ),
+            Status::Unavailable(e) => format!("libtpu runtime metrics unavailable: {e}"),
+            Status::Live if self.current.held.get(id) == Some(&true) => {
+                "the workload's metrics cannot be attributed to this chip".into()
+            }
+            Status::Live => "not used by the running workload".into(),
+            Status::Unsupported => "this build cannot load libtpu (needs glibc)".into(),
+        })
     }
 
     /// Processes holding a chip's device node open. Per-process HBM is not
@@ -270,39 +340,55 @@ impl SamplerState {
     }
 
     fn sample(&mut self) -> Sample {
+        let n = self.chips.len();
+        let scan = tpu::scan_holders(&self.root, &self.chips);
+        let in_use: Vec<Option<bool>> = self
+            .chips
+            .iter()
+            .map(|c| tpu::in_use(&self.root, c))
+            .collect();
         let mut sample = Sample {
-            chips: vec![ChipSample::default(); self.chips.len()],
+            chips: vec![ChipSample::default(); n],
+            held: (0..n)
+                .map(|i| {
+                    in_use[i] == Some(true) || scan.holders.iter().any(|h| h.chips.contains(&i))
+                })
+                .collect(),
+            status: Status::Starting,
             libtpu_version: None,
         };
+        if !sample.held.contains(&true) {
+            // Nothing to read until a workload starts; a loaded SDK stays loaded.
+            // Only chips sysfs cannot vouch for depend on the /proc scan.
+            sample.status = Status::Idle {
+                uncertain: scan.unreadable > 0 && in_use.contains(&None),
+            };
+            return sample;
+        }
         if self.sdk.is_none() {
-            self.try_load();
+            self.try_load(&scan.holders);
         }
         let Some(sdk) = &self.sdk else {
+            sample.status = Status::NoLibrary {
+                pids: scan.holders.iter().map(|h| h.pid).collect(),
+            };
             return sample;
         };
         sample.libtpu_version = sdk.version().map(str::to_string);
 
-        let mut holders: Option<Vec<Holder>> = None;
-        let n = self.chips.len();
+        let mut error = None;
         let mut read = |name: &str, combine: Combine| -> Vec<Option<f64>> {
             let values = match sdk.metric(name) {
                 Ok(m) => m.values,
                 Err(e) => {
                     tracing::trace!(metric = name, error = %e, "TPU metric unavailable");
+                    error.get_or_insert_with(|| e.to_string());
                     return vec![None; n];
                 }
             };
             let values: Vec<Option<f64>> = values.iter().map(|v| parse_value(v)).collect();
-            // Only scan /proc when the values do not cover every chip.
-            let held = if values.len().is_multiple_of(n.max(1)) {
-                None
-            } else {
-                Some(
-                    holders
-                        .get_or_insert_with(|| tpu::holders(&self.root, &self.chips))
-                        .as_slice(),
-                )
-            };
+            // Values that do not cover every chip belong to the chips held.
+            let held = (!values.len().is_multiple_of(n.max(1))).then_some(scan.holders.as_slice());
             per_chip(&values, n, held, combine)
         };
         let duty = read(DUTY_CYCLE, Combine::Mean);
@@ -313,22 +399,28 @@ impl SamplerState {
             chip.hbm_used = used[i].map(|v| v as u64);
             chip.hbm_total = total[i].map(|v| v as u64);
         }
+        let any = sample
+            .chips
+            .iter()
+            .any(|c| c.duty_cycle.is_some() || c.hbm_used.is_some());
+        sample.status = match error {
+            Some(e) if !any => Status::Unavailable(e),
+            _ => Status::Live,
+        };
         sample
     }
 
     /// Load libtpu once a workload holds a chip. Never the first to touch a
-    /// TPU: with no holder, nothing is loaded.
-    fn try_load(&mut self) {
-        let holders = tpu::holders(&self.root, &self.chips);
-        if holders.is_empty() {
-            return;
-        }
+    /// TPU: with no holder, nothing is loaded. A holder this user cannot see
+    /// (known only from sysfs) contributes no mapped library, so the override
+    /// and standard locations are tried.
+    fn try_load(&mut self, holders: &[Holder]) {
         if let Some((seen, at)) = &self.failed {
-            if *seen == holders && at.elapsed() < RETRY_LOAD_AFTER {
+            if seen == holders && at.elapsed() < RETRY_LOAD_AFTER {
                 return;
             }
         }
-        for path in candidates(&self.root, &holders) {
+        for path in candidates(&self.root, holders) {
             match crate::ffi::libtpu::LibtpuSdk::load(&path) {
                 Ok(sdk) => {
                     tracing::info!(
@@ -347,7 +439,7 @@ impl SamplerState {
             }
         }
         tracing::info!("No usable libtpu found; TPU chips listed without live metrics");
-        self.failed = Some((holders, Instant::now()));
+        self.failed = Some((holders.to_vec(), Instant::now()));
     }
 }
 
@@ -438,6 +530,17 @@ fn per_chip(
     out
 }
 
+fn pid_list(pids: &[u32]) -> String {
+    let shown: Vec<String> = pids.iter().take(3).map(|p| p.to_string()).collect();
+    let more = pids.len().saturating_sub(3);
+    let list = shown.join(", ");
+    match (pids.len(), more) {
+        (1, _) => format!("pid {list}"),
+        (_, 0) => format!("pids {list}"),
+        _ => format!("pids {list} (+{more})"),
+    }
+}
+
 /// Parse a metric value such as `"42.10"` or `"34359738368"`.
 fn parse_value(raw: &str) -> Option<f64> {
     let v: f64 = raw.trim().trim_end_matches('%').trim().parse().ok()?;
@@ -508,6 +611,99 @@ mod tests {
     }
 
     #[test]
+    fn notices_explain_every_missing_value() {
+        let host = FakeHost::new("tpu-notice");
+        tpu(&host, "0000:00:05.0", "0x006f", Node::Vfio(2));
+        tpu(&host, "0000:00:06.0", "0x006f", Node::Vfio(3));
+        let mut b = TpuBackend::with_root(host.root.clone()).unwrap();
+        let notice = |b: &TpuBackend, status: Status, chips: Vec<ChipSample>, held: Vec<bool>| {
+            let shown = TpuBackend {
+                root: b.root.clone(),
+                chips: b.chips.clone(),
+                identities: b.identities.clone(),
+                current: Arc::new(Sample {
+                    chips,
+                    held,
+                    status,
+                    libtpu_version: None,
+                }),
+                latest: Arc::new(Mutex::new(None)),
+                _sampler: None,
+            };
+            (shown.telemetry_notice(0), shown.telemetry_notice(1))
+        };
+        b.refresh();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert!(b.telemetry_notice(0).unwrap().starts_with("idle"));
+
+        let none = vec![ChipSample::default(); 2];
+        let (idle, _) = notice(
+            &b,
+            Status::Idle { uncertain: true },
+            none.clone(),
+            vec![false; 2],
+        );
+        assert!(idle.unwrap().contains("need root"));
+        let (hidden, _) = notice(
+            &b,
+            Status::NoLibrary { pids: vec![] },
+            none.clone(),
+            vec![true; 2],
+        );
+        assert!(hidden.unwrap().contains("not visible"));
+        let (lib, _) = notice(
+            &b,
+            Status::NoLibrary {
+                pids: vec![1, 2, 3, 4],
+            },
+            none.clone(),
+            vec![true; 2],
+        );
+        assert!(lib.unwrap().contains("pids 1, 2, 3 (+1)"));
+        let (err, _) = notice(
+            &b,
+            Status::Unavailable("connection refused".into()),
+            none,
+            vec![true; 2],
+        );
+        assert!(err.unwrap().ends_with("connection refused"));
+
+        let live = ChipSample {
+            duty_cycle: Some(50.0),
+            ..ChipSample::default()
+        };
+        let (a, c) = notice(
+            &b,
+            Status::Live,
+            vec![live.clone(), ChipSample::default()],
+            vec![true, false],
+        );
+        assert_eq!(a, None);
+        assert_eq!(c.as_deref(), Some("not used by the running workload"));
+        let (_, c) = notice(
+            &b,
+            Status::Live,
+            vec![live, ChipSample::default()],
+            vec![true, true],
+        );
+        assert!(c.unwrap().contains("cannot be attributed"));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_chip_in_use_by_an_invisible_process_is_not_idle() {
+        let host = FakeHost::new("tpu-in-use");
+        tpu(&host, "0000:00:05.0", "0x006f", Node::Vfio(2));
+        host.write("sys/bus/pci/devices/0000:00:05.0/enable", "1\n");
+        if std::env::var_os(LIBTPU_PATH_ENV).is_some() {
+            return;
+        }
+        let b = TpuBackend::with_root(host.root.clone()).unwrap();
+        let notice = b.telemetry_notice(0).unwrap();
+        assert!(notice.contains("not visible"), "{notice}");
+    }
+
+    #[test]
     fn parses_metric_text() {
         assert_eq!(parse_value(" 42.5 "), Some(42.5));
         assert_eq!(parse_value("34359738368"), Some(34359738368.0));
@@ -538,6 +734,16 @@ mod tests {
         assert_eq!(b.memory_used(0), None);
         assert_eq!(b.utilization(0), None);
         assert_eq!(b.snapshot(5), None);
+        assert_eq!(b.telemetry_notice(5), None);
+        // Chip 1 is held by a process whose libtpu cannot be found: say so.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if std::env::var_os(LIBTPU_PATH_ENV).is_none() {
+            let notice = b.telemetry_notice(1).unwrap();
+            assert!(
+                notice.contains("pid 4242") && notice.contains(LIBTPU_PATH_ENV),
+                "{notice}"
+            );
+        }
         assert_eq!(
             b.collect_processes(),
             [GpuProcessInfo {

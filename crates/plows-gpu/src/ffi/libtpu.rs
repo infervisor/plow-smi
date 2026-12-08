@@ -127,6 +127,15 @@ unsafe impl Send for LibtpuSdk {}
 impl LibtpuSdk {
     /// Load `path`, check its SDK table and create a client.
     pub fn load(path: &Path) -> Result<Self> {
+        // libtpu's initialization rewires process-wide signal handling (it
+        // ignores SIGHUP and installs its own termination and crash handlers),
+        // which would outlive this call: a monitor whose terminal closes must
+        // still exit. Restore the host process's handling afterwards.
+        let _signals = SavedSignals::save();
+        Self::load_inner(path)
+    }
+
+    fn load_inner(path: &Path) -> Result<Self> {
         let lib = unsafe { Library::new(path) }.map_err(|e| {
             tracing::debug!(path = %path.display(), error = %e, "libtpu did not load");
             GpuError::LibraryNotFound {
@@ -293,6 +302,50 @@ impl Drop for LibtpuSdk {
         if let Some(f) = self.api().client_destroy {
             // SAFETY: the client was created by this table and is destroyed once.
             unsafe { f(&mut args as *mut _ as *mut c_void) };
+        }
+    }
+}
+
+/// Signals whose disposition belongs to the host process, not to libtpu:
+/// how it is stopped, and how it reports its own crashes. libtpu's other
+/// choices (such as ignoring `SIGPROF` for its profiler) are left in place.
+const RESTORED_SIGNALS: [libc::c_int; 10] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGABRT,
+    libc::SIGTRAP,
+];
+
+/// Signal dispositions saved on creation and restored on drop.
+struct SavedSignals(Vec<(libc::c_int, libc::sigaction)>);
+
+impl SavedSignals {
+    fn save() -> Self {
+        Self(
+            RESTORED_SIGNALS
+                .iter()
+                .filter_map(|&sig| {
+                    // SAFETY: querying a valid signal's disposition into zeroed storage.
+                    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+                    let ok = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } == 0;
+                    ok.then_some((sig, old))
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for SavedSignals {
+    fn drop(&mut self) {
+        for (sig, old) in &self.0 {
+            // SAFETY: reinstalls a disposition the kernel returned for this signal.
+            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
         }
     }
 }
@@ -482,6 +535,23 @@ fn build_stamp(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_handling_is_restored() {
+        let ignored = |sig| {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe { libc::sigaction(sig, std::ptr::null(), &mut cur) };
+            cur.sa_sigaction == libc::SIG_IGN
+        };
+        assert!(!ignored(libc::SIGQUIT));
+        {
+            let _saved = SavedSignals::save();
+            // What libtpu initialization does to SIGHUP, on a signal the test runner leaves alone.
+            unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+            assert!(ignored(libc::SIGQUIT));
+        }
+        assert!(!ignored(libc::SIGQUIT));
+    }
 
     #[test]
     fn decodes_both_string_forms() {

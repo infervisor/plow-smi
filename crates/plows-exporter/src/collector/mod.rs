@@ -54,6 +54,9 @@ pub struct GpuSnapshot {
     pub fan_speed: Option<u32>,
     /// Optional CPU/NPU/shared-memory telemetry; never treated as dedicated VRAM.
     pub soc: Option<plows_gpu::SocMetrics>,
+    /// Why some live values are missing, when the backend knows (for example
+    /// a TPU with no workload running).
+    pub notice: Option<String>,
 }
 
 impl GpuSnapshot {
@@ -83,6 +86,7 @@ impl GpuSnapshot {
             temperature_celsius: None,
             fan_speed: None,
             soc: None,
+            notice: None,
         }
     }
 }

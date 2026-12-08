@@ -1,6 +1,6 @@
 //! Plow SMI — Unified GPU management CLI.
 //!
-//! Single binary providing:
+//! Single binary providing (`plow-smi` alone opens `top`):
 //!   plow-smi export   — Start Prometheus metrics exporter
 //!   plow-smi top      — Interactive TUI GPU monitor
 //!   plow-smi ctl      — GPU power & clock control (NVIDIA + AMD)
@@ -17,14 +17,16 @@ use plows_ctl::{OutputFormat, PerfLevel};
     version,
     about = "Plow SMI — Professional GPU observability & control toolkit",
     long_about = "Unified binary for GPU monitoring, metrics export, and power control.\n\n\
+                  Running plow-smi with no subcommand opens the terminal monitor (top).\n\n\
                   Subcommands:\n\
                   • export  — Start Prometheus metrics HTTP server\n\
                   • top     — Interactive terminal GPU dashboard\n\
                   • ctl     — GPU power/clock control operations (NVIDIA + AMD)"
 )]
 struct Cli {
+    /// With no subcommand, `plow-smi` opens the terminal monitor (`top`).
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -226,7 +228,8 @@ pub enum CtlCommands {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let log_level = match &cli.command {
+    let command = cli.command.unwrap_or(Commands::Top);
+    let log_level = match &command {
         Commands::Export(config) => config.log_level.as_str(),
         _ => "warn",
     };
@@ -238,7 +241,7 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    match cli.command {
+    match command {
         Commands::Export(config) => cmd_export::run(config),
 
         Commands::Top => plows_top::run().map_err(|e| anyhow::anyhow!("{e}")),
@@ -261,6 +264,17 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }
+    }
+
+    #[test]
+    fn no_subcommand_opens_top_and_help_still_works() {
+        assert!(Cli::try_parse_from(["plow-smi"]).unwrap().command.is_none());
+        assert!(matches!(
+            Cli::try_parse_from(["plow-smi", "top"]).unwrap().command,
+            Some(Commands::Top)
+        ));
+        let help = Cli::try_parse_from(["plow-smi", "--help"]).err().unwrap();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
     }
     use clap::CommandFactory;
 }

@@ -55,8 +55,8 @@ pub struct App {
     pub gpus: Vec<GpuSnapshot>,
     /// e.g. `nvidia:1 amd:2`
     pub backend_summary: String,
-    pub driver_version: String,
-    pub cuda_version: String,
+    /// Driver or runtime-library version per vendor, refreshed every tick.
+    pub versions: Vec<(&'static str, String)>,
     pub device_count: u32,
     pub selected_gpu: usize,
 
@@ -94,6 +94,8 @@ pub struct App {
     pub overview_focus: OverviewFocus,
     /// First visible row of the CPU panel.
     pub cpu_scroll: usize,
+    /// Classic per-core bars instead of the compact CPU grid.
+    pub cpu_expanded: bool,
     /// Largest useful `cpu_scroll`, recorded by the last draw.
     pub cpu_scroll_max: Cell<usize>,
 }
@@ -108,8 +110,7 @@ impl App {
         let system = sys_collector.collect();
         let device_count = gpu_collector.device_count;
         let backend_summary = gpu_collector.backend_summary.clone();
-        let driver_version = gpu_collector.driver_version.clone();
-        let cuda_version = gpu_collector.cuda_version.clone();
+        let versions = gpu_collector.versions();
 
         let mut sysinfo = System::new()?;
         sysinfo.refresh_cpu_usage();
@@ -134,8 +135,7 @@ impl App {
             gpus,
             system,
             backend_summary,
-            driver_version,
-            cuda_version,
+            versions,
             device_count,
             selected_gpu: 0,
             per_core_usage,
@@ -161,6 +161,7 @@ impl App {
             scroll_offset: 0,
             overview_focus: OverviewFocus::Gpu,
             cpu_scroll: 0,
+            cpu_expanded: false,
             cpu_scroll_max: Cell::new(0),
         })
     }
@@ -168,6 +169,7 @@ impl App {
     /// Refresh all metrics.
     pub fn tick(&mut self) {
         self.gpus = self.gpu_collector.collect();
+        self.versions = self.gpu_collector.versions();
         self.device_count = self.gpus.len() as u32;
         if self.selected_gpu >= self.gpus.len() && !self.gpus.is_empty() {
             self.selected_gpu = self.gpus.len() - 1;
@@ -220,7 +222,14 @@ impl App {
                 let util = gpu.gpu_utilization_percent.unwrap_or(0) as f64;
                 push_history(&mut self.gpu_util_history[i], util);
 
-                let mem_util = gpu.memory_utilization_percent.unwrap_or(0) as f64;
+                // Memory-controller busy where reported, else occupancy (TPU HBM).
+                let occupancy = match (gpu.memory_used_bytes, gpu.memory_total_bytes) {
+                    (Some(used), Some(total)) if total > 0 => {
+                        Some((used as f64 / total as f64 * 100.0) as i64)
+                    }
+                    _ => None,
+                };
+                let mem_util = gpu.memory_utilization_percent.or(occupancy).unwrap_or(0) as f64;
                 push_history(&mut self.mem_util_history[i], mem_util);
 
                 let temp = gpu.temperature_celsius.unwrap_or(0) as f64;

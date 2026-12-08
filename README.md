@@ -44,9 +44,9 @@ cargo build --release
 ./target/release/plows-ctl amd list
 ./target/release/plows-ctl apple info   # Apple Silicon, read-only
 
-# Unified CLI
+# Unified CLI (plow-smi alone opens the terminal monitor)
+./target/release/plow-smi
 ./target/release/plow-smi export --all
-./target/release/plow-smi top
 ./target/release/plow-smi ctl nvidia-list
 ./target/release/plow-smi ctl apple-info --format json   # Apple Silicon
 ./target/release/plow-smi export --apple --system         # Apple Silicon exporter
@@ -269,11 +269,23 @@ When a workload uses a subset of chips (`TPU_VISIBLE_CHIPS`), its values are
 attributed to the chips it holds. With several workloads on one host, only
 values covering every chip are attributed. Values are never guessed onto a chip.
 
+Whenever live values are missing, `plow-smi top` and `ctl list` say why: no
+workload is using the chip (read without privileges from the PCI `enable`
+count that `vfio-pci` keeps), the workload's process is not visible to this
+user, no usable `libtpu.so` was found, or the runtime metrics service did not
+answer. Loading libtpu does not change how plow-smi handles signals: libtpu's
+initialization ignores `SIGHUP` and installs its own handlers, and plow-smi
+restores its own afterwards, so closing the terminal still ends `top`.
+
 ```bash
-plow-smi ctl list              # chips, generation, HBM
+plow-smi                       # terminal monitor: TPU rows, duty cycle, HBM, status
+plow-smi ctl list              # chips, generation, HBM, and why values are missing
 plow-smi export --tpu          # Prometheus, vendor="google"
-plow-smi top
 ```
+
+In the monitor the CPU panel stays a few lines tall at any core count: a
+summary line, then every core as htop bars, compact `12 ▅▅▏  42` cells or a
+one-character heat map, whichever fits. `e` switches to full per-core bars.
 
 ### NixOS
 

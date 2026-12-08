@@ -12,13 +12,14 @@
 //!   ?            — Toggle help
 //!   ↑ / ↓ / j/k  — Scroll focused panel (PgUp/PgDn: by 10)
 //!   c / g        — Focus CPU / GPU panel (Overview)
+//!   e            — Expand / compact CPU cores
 
 pub mod app;
 pub mod gpu;
 pub mod system;
 pub mod ui;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::time::{Duration, Instant};
 
 use crossterm::{
@@ -35,6 +36,10 @@ const TICK_RATE: Duration = Duration::from_secs(1);
 
 /// Run the TUI GPU & system monitor application.
 pub fn run() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "the monitor needs an interactive terminal; see --help for the export and ctl commands"
+    );
     // Setup terminal
     enable_raw_mode()?;
     let _restore = TerminalRestore;
@@ -64,6 +69,12 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Res
     app.tick();
 
     loop {
+        // A closed terminal (window closed, SSH dropped, multiplexer killed)
+        // leaves stdin at EOF: poll then reports input forever and nothing
+        // errors, so quit rather than spin. A hung-up tty fails `isatty`.
+        if !io::stdin().is_terminal() {
+            break;
+        }
         terminal.draw(|frame| ui::draw(frame, &app))?;
 
         let timeout = TICK_RATE.saturating_sub(last_tick.elapsed());
@@ -109,6 +120,10 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Res
                         // Overview panel focus
                         KeyCode::Char('c') => app.overview_focus = OverviewFocus::Cpu,
                         KeyCode::Char('g') => app.overview_focus = OverviewFocus::Gpu,
+                        KeyCode::Char('e') => {
+                            app.cpu_expanded = !app.cpu_expanded;
+                            app.cpu_scroll = 0;
+                        }
 
                         _ => {}
                     }

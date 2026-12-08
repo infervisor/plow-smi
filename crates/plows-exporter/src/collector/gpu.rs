@@ -94,6 +94,23 @@ impl GpuCollector {
         mgr.cuda_version()
     }
 
+    /// Driver or runtime-library version per vendor that reports one, e.g.
+    /// `("nvidia", "550.54")` or `("google", "0.0.17")` for libtpu. Values can
+    /// appear after startup (libtpu loads once a workload runs).
+    pub fn backend_versions(&self) -> Vec<(&'static str, String)> {
+        let Some(manager) = &self.manager else {
+            return Vec::new();
+        };
+        let Ok(mgr) = manager.lock() else {
+            return Vec::new();
+        };
+        mgr.backends()
+            .iter()
+            .filter(|b| self.vendor_allowed(b.vendor()))
+            .filter_map(|b| Some((b.vendor().as_str(), b.driver_version()?)))
+            .collect()
+    }
+
     /// GPU processes from backends that support process enumeration.
     pub fn collect_gpu_processes(&self) -> Vec<GpuProcessInfo> {
         let Some(manager) = &self.manager else {
@@ -206,6 +223,7 @@ impl Collector for GpuCollector {
                 snap.temperature_celsius = m.temperature.map(|t| t as i64);
                 snap.fan_speed = m.fan_speed.map(|f| f as u32);
                 snap.soc = m.soc;
+                snap.notice = backend.telemetry_notice(id);
 
                 debug!(
                     index = snap.index,
