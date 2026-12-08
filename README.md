@@ -286,6 +286,23 @@ still shuts down gracefully. Loading never delays `top` or the exporter: chips
 show "waiting for the first TPU sample" until it is done; `ctl list` waits up
 to 15 s for it. `ctl capabilities` lists TPUs as read-only devices.
 
+Libraries found in a workload's memory maps or on disk are loaded only when
+the file and every directory above it are owned by root, the user running
+plow-smi or (under `sudo`) the invoking user, and writable by no one else
+(a per-user group, or a sticky directory such as `/tmp`, is fine), so a
+privileged monitor never runs code another user could have placed or swapped;
+`TPU_LIBRARY_PATH` is trusted as given. If metrics stay unavailable for
+30 s while a chip is held (a workload restarted with another libtpu), the SDK
+client is recreated from the current workload's library. The exporter reports
+each chip's state as `gpu_telemetry_state{...,state="idle"} 1`.
+
+> **Breaking change for TPU dashboards.** The earlier HTTP-scraping TPU
+> collector labelled series `vendor="tpu"` with uuid `tpu-<name>-chip-N` and
+> the chip id as `gpu_index`. TPUs now use `vendor="google"`, uuid
+> `TPU-<pci address>` and the host-wide device index shared with GPUs, and
+> no longer export power or temperature (the runtime does not publish them).
+> Update queries filtering on `vendor="tpu"`.
+
 ```bash
 plow-smi                       # terminal monitor: TPU rows, duty cycle, HBM, status
 plow-smi ctl list              # chips, generation, HBM, and why values are missing

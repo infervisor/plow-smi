@@ -129,25 +129,48 @@ unsafe impl Send for LibtpuSdk {}
 
 impl LibtpuSdk {
     /// Load `path`, check its SDK table and create a client.
-    pub fn load(path: &Path) -> Result<Self> {
+    ///
+    /// With `check_owner`, the library and every directory above it must be
+    /// owned by root, this user or (under sudo) the invoking user, and
+    /// writable by no one else ([`trusted_path`]): libraries are found through
+    /// other processes' memory maps, and a privileged monitor must not run
+    /// code another user controls. Since no other user can change any part
+    /// of such a path, it cannot be swapped between the check and the load.
+    /// An explicitly configured path is the operator's choice and is loaded
+    /// without the check.
+    pub fn load(path: &Path, check_owner: bool) -> Result<Self> {
+        if check_owner {
+            trusted_path(path).map_err(|why| {
+                tracing::info!(path = %path.display(), "not loading libtpu: {why}");
+                GpuError::InitializationFailed(format!("{}: {why}", path.display()))
+            })?;
+        }
         // libtpu's initialization rewires process-wide signal handling (it
         // ignores SIGHUP and installs its own termination and crash handlers),
         // which would outlive this call: a monitor whose terminal closes must
         // still exit. Restore the host process's handling afterwards.
-        let _signals = SavedSignals::save();
-        Self::load_inner(path)
+        let mut signals = SavedSignals::save();
+        let sdk = Self::load_inner(path, &mut signals.library_base);
+        drop(signals);
+        sdk
     }
 
-    fn load_inner(path: &Path) -> Result<Self> {
+    // Loaded by its own path: libtpu finds itself by the name it was loaded
+    // under, and stalls when that is a `/proc/self/fd` link.
+    fn load_inner(path: &Path, base: &mut Option<usize>) -> Result<Self> {
         let lib = unsafe { Library::new(path) }.map_err(|e| {
             tracing::debug!(path = %path.display(), error = %e, "libtpu did not load");
             GpuError::LibraryNotFound {
                 candidates: path.display().to_string(),
             }
         })?;
+        // Its initializers have run and its threads may be running: never
+        // unload it, on any path out of here.
+        let lib = ManuallyDrop::new(lib);
         // SAFETY: `GetLibtpuSdkApi` takes nothing and returns the table pointer.
         let get: unsafe extern "C" fn() -> *const Api =
             unsafe { dynlib::resolve_required(&lib, b"GetLibtpuSdkApi\0", "libtpu") }?;
+        *base = library_base(get as *const c_void);
         let api = unsafe { get() };
         // SAFETY: a non-null table is a static object that lives as long as the library.
         let table = unsafe { api.as_ref() }.ok_or_else(|| {
@@ -179,7 +202,7 @@ impl LibtpuSdk {
             client: std::ptr::null_mut(),
             path: path.to_path_buf(),
             version: version(path),
-            _lib: ManuallyDrop::new(lib),
+            _lib: lib,
         };
         let mut args = HandleArgs {
             handle: std::ptr::null_mut(),
@@ -336,13 +359,20 @@ const RESTORED_SIGNALS: [libc::c_int; 10] = [
     libc::SIGTRAP,
 ];
 
-/// Signal dispositions saved on creation and restored on drop.
-struct SavedSignals(Vec<(libc::c_int, libc::sigaction)>);
+/// Signal dispositions saved on creation; on drop, those libtpu changed are
+/// restored.
+struct SavedSignals {
+    saved: Vec<(libc::c_int, libc::sigaction)>,
+    /// Load address of the library, once known: handlers inside it are
+    /// libtpu's.
+    library_base: Option<usize>,
+}
 
 impl SavedSignals {
     fn save() -> Self {
-        Self(
-            RESTORED_SIGNALS
+        Self {
+            library_base: None,
+            saved: RESTORED_SIGNALS
                 .iter()
                 .filter_map(|&sig| {
                     // SAFETY: querying a valid signal's disposition into zeroed storage.
@@ -351,19 +381,19 @@ impl SavedSignals {
                     ok.then_some((sig, old))
                 })
                 .collect(),
-        )
+        }
     }
 }
 
 impl Drop for SavedSignals {
     fn drop(&mut self) {
-        for (sig, old) in &self.0 {
+        for (sig, old) in &self.saved {
             // SAFETY: querying a valid signal's disposition into zeroed storage.
             let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
             if unsafe { libc::sigaction(*sig, std::ptr::null(), &mut now) } != 0 {
                 continue;
             }
-            if set_by_libtpu(&now, old) {
+            if set_by_libtpu(&now, old, self.library_base) {
                 // SAFETY: reinstalls a disposition the kernel returned for this signal.
                 unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
             }
@@ -374,8 +404,10 @@ impl Drop for SavedSignals {
 /// Whether a disposition changed since `old` was saved is libtpu's doing.
 /// Other threads may install handlers while the library loads (an async
 /// runtime registering its shutdown signals); those are kept. libtpu either
-/// ignores or defaults a signal, or installs a handler inside itself.
-fn set_by_libtpu(now: &libc::sigaction, old: &libc::sigaction) -> bool {
+/// ignores or defaults a signal, or installs a handler inside itself, which
+/// is recognised by the library's load address (`base`), whatever its file
+/// is called.
+fn set_by_libtpu(now: &libc::sigaction, old: &libc::sigaction, base: Option<usize>) -> bool {
     let handler = now.sa_sigaction;
     if handler == old.sa_sigaction {
         return false;
@@ -383,14 +415,145 @@ fn set_by_libtpu(now: &libc::sigaction, old: &libc::sigaction) -> bool {
     if handler == libc::SIG_IGN || handler == libc::SIG_DFL {
         return true;
     }
+    base.is_some() && library_base(handler as *const c_void) == base
+}
+
+/// Load address of the shared object containing `addr`.
+fn library_base(addr: *const c_void) -> Option<usize> {
     // SAFETY: dladdr only inspects the loader's tables for this address.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-    let found = unsafe { libc::dladdr(handler as *const c_void, &mut info) } != 0;
-    found
-        && !info.dli_fname.is_null()
-        && unsafe { CStr::from_ptr(info.dli_fname) }
-            .to_str()
-            .is_ok_and(crate::tpu::is_libtpu)
+    let found = unsafe { libc::dladdr(addr, &mut info) } != 0;
+    (found && !info.dli_fbase.is_null()).then_some(info.dli_fbase as usize)
+}
+
+/// Whether `gid` is `uid`'s own group: its primary group, with no other user
+/// listed as a member. Unknown users or groups (say, an unreachable
+/// directory service) count as shared.
+fn private_group(uid: u32, gid: u32) -> bool {
+    let mut buf = vec![0 as c_char; 64 * 1024];
+    // SAFETY: the *_r lookups write only into the given structs and buffer,
+    // and the results are read before the buffer is reused.
+    unsafe {
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        if libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) != 0
+            || found.is_null()
+            || pw.pw_gid != gid
+        {
+            return false;
+        }
+        let mut gr: libc::group = std::mem::zeroed();
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        if libc::getgrgid_r(gid, &mut gr, buf.as_mut_ptr(), buf.len(), &mut found) != 0
+            || found.is_null()
+        {
+            return false;
+        }
+        // Members are a null-terminated list; the owner alone may appear.
+        let mut member = gr.gr_mem;
+        while !member.is_null() && !(*member).is_null() {
+            if CStr::from_ptr(*member).to_bytes() != CStr::from_ptr(pw.pw_name).to_bytes() {
+                return false;
+            }
+            member = member.add(1);
+        }
+        true
+    }
+}
+
+/// Why the library at `path` may not be loaded by this process, if it may
+/// not: the file and each directory above it must be owned by a trusted user
+/// ([`trusted_meta`]) and not be symlinks, so nobody else can replace any
+/// part of the path.
+///
+/// A path through `/proc/<pid>/root` (a workload's library, as its memory
+/// map names it, already resolved) is checked inside that root, the root
+/// itself included; any other path is resolved first.
+fn trusted_path(path: &Path) -> std::result::Result<(), String> {
+    use std::path::Component;
+    let parts: Vec<Component> = path.components().collect();
+    // Index of the `root` in `.../proc/<pid>/root/...`, if any.
+    let proc_root = parts.windows(3).position(|w| {
+        w[0].as_os_str() == "proc"
+            && w[1]
+                .as_os_str()
+                .to_str()
+                .is_some_and(|p| p.parse::<u32>().is_ok())
+            && w[2].as_os_str() == "root"
+    });
+    let (path, stop) = match proc_root {
+        Some(at) => {
+            let root: PathBuf = parts[..at + 3].iter().collect();
+            (path.to_path_buf(), Some(root))
+        }
+        None => (
+            std::fs::canonicalize(path).map_err(|e| e.to_string())?,
+            None,
+        ),
+    };
+    let file = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !file.is_file() {
+        return Err("not a regular file".into());
+    }
+    trusted_meta(&file).map_err(|why| format!("{}: {why}", path.display()))?;
+    for dir in path.ancestors().skip(1) {
+        let at_stop = stop.as_deref() == Some(dir);
+        // The workload's root is a link to its `/`: check where it leads.
+        let meta = if at_stop {
+            std::fs::metadata(dir)
+        } else {
+            std::fs::symlink_metadata(dir)
+        }
+        .map_err(|e| e.to_string())?;
+        if !meta.is_dir() {
+            return Err(format!("{}: not a directory", dir.display()));
+        }
+        // In a sticky directory (/tmp) others may add entries but not rename
+        // or remove ours, and the entry below was checked itself.
+        let sticky = {
+            use std::os::unix::fs::MetadataExt;
+            meta.mode() & 0o1000 != 0
+        };
+        if !sticky {
+            trusted_meta(&meta).map_err(|why| format!("{}: {why}", dir.display()))?;
+        }
+        if at_stop {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Why an inode may not be trusted, if it may not: it must be owned by root,
+/// this user or (under sudo) the invoking user, and writable by no one else.
+fn trusted_meta(meta: &std::fs::Metadata) -> std::result::Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.mode() & 0o002 != 0 {
+        return Err("writable by others".into());
+    }
+    // umask 002 with per-user groups (the Ubuntu default) makes files
+    // group-writable by a group only their owner is in: that is fine.
+    if meta.mode() & 0o020 != 0 && !private_group(meta.uid(), meta.gid()) {
+        return Err(format!(
+            "writable by group {}, which other users may share",
+            meta.gid()
+        ));
+    }
+    // SAFETY: geteuid cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    // Root's environment is set by whoever ran sudo, who may use root anyway.
+    let invoker = (euid == 0)
+        .then(|| std::env::var("SUDO_UID").ok()?.parse::<u32>().ok())
+        .flatten();
+    let owner = meta.uid();
+    if owner == 0 || owner == euid || Some(owner) == invoker {
+        Ok(())
+    } else {
+        Err(format!(
+            "owned by uid {owner}; set {} to load it anyway",
+            crate::backend::LIBTPU_PATH_ENV
+        ))
+    }
 }
 
 /// libc++ `std::string` in the layout libtpu is built with: a long string
@@ -445,8 +608,7 @@ unsafe fn value_ptrs(vals: &GetMetricValuesArgs) -> &[*const c_char] {
 
 /// Free a metric and the value array returned for it.
 ///
-/// The value array is always freed. The metric itself is freed only when the
-/// read was `complete` and its fields decode to exactly the description and
+/// Both are freed only when the read was `complete` and its fields decode to exactly the description and
 /// values libtpu returned for it; a libtpu with a different layout would fail
 /// that check, so its metrics are leaked (with one warning) rather than freed
 /// wrongly. An incomplete read (a transient error) proves nothing about the
@@ -506,12 +668,14 @@ unsafe fn release_metric(
             libc::free(m.data as *mut c_void);
             libc::free(metric as *mut c_void);
         }
+        // SAFETY: the array was malloc'd by libtpu for this call (the
+        // verified layout is the one where it is) and is ours to free.
+        unsafe { libc::free(vals.values as *mut c_void) };
     } else if complete && !LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!("unrecognized libtpu metric layout; metric objects will not be freed");
     }
-    // SAFETY: the array was malloc'd by libtpu for this call and is ours to
-    // free; free(NULL) is a no-op.
-    unsafe { libc::free(vals.values as *mut c_void) };
+    // Unverified: the value array is leaked with the metric, since how it
+    // was allocated is exactly what could not be confirmed.
 }
 
 /// # Safety
@@ -684,6 +848,76 @@ mod tests {
             host_handler as *const () as libc::sighandler_t
         );
         unsafe { libc::signal(libc::SIGTRAP, before) };
+    }
+
+    #[test]
+    fn handlers_inside_the_loaded_library_are_libtpus() {
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        old.sa_sigaction = libc::SIG_DFL;
+        let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+        now.sa_sigaction = host_handler as *const () as libc::sighandler_t;
+        let here = library_base(host_handler as *const () as *const c_void);
+        assert!(here.is_some());
+        // Inside the library that was loaded, whatever its file name.
+        assert!(set_by_libtpu(&now, &old, here));
+        // Elsewhere, or before the library's address is known: kept.
+        assert!(!set_by_libtpu(&now, &old, Some(1)));
+        assert!(!set_by_libtpu(&now, &old, None));
+        now.sa_sigaction = libc::SIG_IGN;
+        assert!(set_by_libtpu(&now, &old, None));
+    }
+
+    #[test]
+    fn only_paths_no_one_else_can_change_are_loaded() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let set =
+            |p: &Path, mode| std::fs::set_permissions(p, PermissionsExt::from_mode(mode)).unwrap();
+        // Not under /tmp, whose sticky world-writable directory is itself untrusted.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/owner-test-{}", std::process::id()));
+        let lib = dir.join("libtpu/libtpu.so");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, b"elf").unwrap();
+        set(&lib, 0o644);
+        let ancestors_ok = trusted_path(&lib);
+        if ancestors_ok.is_ok() {
+            // A world-writable file or directory on the way is refused.
+            set(&lib, 0o666);
+            assert!(trusted_path(&lib)
+                .unwrap_err()
+                .contains("writable by others"));
+            set(&lib, 0o644);
+            set(lib.parent().unwrap(), 0o777);
+            assert!(trusted_path(&lib)
+                .unwrap_err()
+                .contains("writable by others"));
+            set(lib.parent().unwrap(), 0o755);
+            // Group-writable: fine exactly when the group is the owner's own.
+            set(&lib, 0o664);
+            let meta = std::fs::metadata(&lib).unwrap();
+            assert_eq!(
+                trusted_path(&lib).is_ok(),
+                private_group(meta.uid(), meta.gid())
+            );
+            set(&lib, 0o644);
+            // A symlinked library is followed to the real one and checked there.
+            let link = dir.join("link.so");
+            std::os::unix::fs::symlink(&lib, &link).unwrap();
+            assert_eq!(trusted_path(&link), Ok(()));
+        }
+        // Our own file in a sticky world-writable directory (/tmp) is fine;
+        // a file others can write there is not, and is never loaded.
+        let tmp = std::env::temp_dir().join(format!("plows-owner-{}.so", std::process::id()));
+        std::fs::write(&tmp, b"elf").unwrap();
+        set(&tmp, 0o644);
+        assert_eq!(trusted_path(&tmp), Ok(()));
+        set(&tmp, 0o666);
+        assert!(trusted_path(&tmp).is_err());
+        assert!(LibtpuSdk::load(&tmp, true).is_err());
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!private_group(0, u32::MAX - 1));
+        ancestors_ok.unwrap();
     }
 
     #[test]

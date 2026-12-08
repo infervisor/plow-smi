@@ -33,6 +33,10 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(10);
 /// Wait before trying again after every candidate library failed.
 const RETRY_LOAD_AFTER: Duration = Duration::from_secs(60);
+/// A loaded SDK whose reads have failed this long while a chip is held is
+/// replaced: the workload may have been restarted with another libtpu, or
+/// the client lost its runtime. (The library itself stays mapped.)
+const RELOAD_AFTER: Duration = Duration::from_secs(30);
 /// Longest a dropped backend waits for its sampler to stop. A sampler stuck
 /// in a slow library call is detached rather than holding up the caller's
 /// exit (a terminal monitor restores the terminal only after this).
@@ -423,6 +427,8 @@ struct SamplerState {
     sdk: Option<crate::ffi::libtpu::LibtpuSdk>,
     /// Holders at the last failed load, and when to try again regardless.
     failed: Option<(Vec<Holder>, Instant)>,
+    /// Since when reads have failed with a chip held.
+    unavailable_since: Option<Instant>,
 }
 
 #[cfg(all(
@@ -438,6 +444,7 @@ impl SamplerState {
             chips,
             sdk: None,
             failed: None,
+            unavailable_since: None,
         }
     }
 
@@ -504,6 +511,12 @@ impl SamplerState {
                 }
             };
             let values: Vec<Option<f64>> = values.iter().map(|v| parse_value(v)).collect();
+            // Probing, the holders are unknown, so only one value for every
+            // chip on the host is unambiguous (per-core values for a subset
+            // could divide evenly onto the wrong chips).
+            if probing && values.len() != n {
+                return vec![None; n];
+            }
             per_chip(&values, n, targets.as_deref(), combine)
         };
         let duty = read(DUTY_CYCLE, Combine::Mean);
@@ -523,6 +536,19 @@ impl SamplerState {
             Some(e) if !any => Status::Unavailable(e),
             _ => Status::Live,
         };
+        if matches!(sample.status, Status::Unavailable(_)) {
+            let since = *self.unavailable_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= RELOAD_AFTER {
+                tracing::info!(
+                    "libtpu metrics unavailable for {RELOAD_AFTER:?}; reloading the SDK"
+                );
+                self.sdk = None;
+                self.failed = None;
+                self.unavailable_since = None;
+            }
+        } else {
+            self.unavailable_since = None;
+        }
         sample
     }
 
@@ -536,8 +562,12 @@ impl SamplerState {
                 return;
             }
         }
+        let chosen = override_path();
         for path in candidates(&self.root, holders) {
-            match crate::ffi::libtpu::LibtpuSdk::load(&path) {
+            // Libraries found on disk or in another process's maps must be
+            // owned by someone trusted; the explicit override is trusted.
+            let check_owner = chosen.as_ref() != Some(&path);
+            match crate::ffi::libtpu::LibtpuSdk::load(&path, check_owner) {
                 Ok(sdk) => {
                     tracing::info!(
                         path = %sdk.path().display(),
