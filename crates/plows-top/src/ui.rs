@@ -152,7 +152,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Constraint::Length(1), // Header bar
             Constraint::Length(1), // Tab bar
             Constraint::Min(10),   // Content
-            Constraint::Length(2), // Footer
+            Constraint::Length(1), // Footer
         ])
         .split(size);
 
@@ -218,14 +218,15 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(GREEN),
         ),
         Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(
-            versions_label(&app.versions),
-            Style::default().fg(DARK_GRAY),
-        ),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(now, Style::default().fg(CYAN)),
-        Span::raw(" "),
     ];
+    let mut spans = spans;
+    let versions = versions_label(&app.versions);
+    if !versions.is_empty() {
+        spans.push(Span::styled(versions, Style::default().fg(DARK_GRAY)));
+        spans.push(Span::styled(" │ ", Style::default().fg(DARK_GRAY)));
+    }
+    spans.push(Span::styled(now, Style::default().fg(CYAN)));
+    spans.push(Span::raw(" "));
 
     let para = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(30, 30, 46)));
     frame.render_widget(para, area);
@@ -263,7 +264,7 @@ fn versions_label(versions: &[(&'static str, String)]) -> String {
 fn draw_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
     let titles = vec![
         Line::from(" [1] Overview "),
-        Line::from(" [2] GPU Detail "),
+        Line::from(" [2] Device Detail "),
         Line::from(" [3] Processes "),
     ];
 
@@ -285,83 +286,140 @@ fn draw_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
 // ─── Overview Tab ───────────────────────────────────────────────────────────
 
 fn draw_overview(frame: &mut Frame, app: &App, area: Rect) {
-    let gpu_full: u16 = app.gpus.iter().map(gpu_full_height).sum();
-    let (system_height, history_height) = overview_heights(
+    let memory_width = memory_panel_width(area.width);
+    let system_natural = cpu_section_height(app, area.width - memory_width)
+        .max(memory_lines(app, memory_width.saturating_sub(2), 0).len() as u16 + 2);
+    let devices_full: u16 = app.gpus.iter().map(gpu_full_height).sum();
+    let plan = plan_overview(
         area.height,
-        cpu_section_height(app, cpu_panel_width(area.width)),
-        gpu_full,
+        system_natural,
+        devices_full,
         app.gpus.len() as u16,
     );
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(system_height),  // CPU + Mem section
-            Constraint::Min(0),                 // GPU overview
-            Constraint::Length(history_height), // Sparklines
+            Constraint::Length(plan.system),
+            Constraint::Length(plan.devices),
+            Constraint::Length(plan.history),
+            Constraint::Length(plan.processes),
         ])
         .split(area);
 
     draw_system_section(frame, app, chunks[0]);
     draw_gpu_overview(frame, app, chunks[1]);
-    if history_height > 0 {
+    if plan.history > 0 {
         draw_history_section(frame, app, chunks[2]);
+    }
+    if plan.processes > 0 {
+        draw_processes(frame, app, chunks[3]);
     }
 }
 
-const HISTORY_HEIGHT: u16 = 6;
-const MIN_SYSTEM_HEIGHT: u16 = 8;
+/// Smallest useful CPU/memory row: borders, the CPU summary and a few lines.
+const MIN_SYSTEM_HEIGHT: u16 = 6;
+/// Smallest useful history row: borders and three rows of chart.
+const MIN_HISTORY_HEIGHT: u16 = 5;
+/// History charts stop growing here; taller ones only add empty sky.
+const MAX_HISTORY_HEIGHT: u16 = 10;
+/// Smallest useful process list: borders, header and three processes.
+const MIN_PROCESS_HEIGHT: u16 = 6;
 
-/// Split the overview's height between the system and history sections,
-/// leaving the rest to the GPU panel. GPUs get priority: the history
-/// sparklines are dropped and the CPU panel shrinks before GPUs are squeezed
-/// into compact one-line rows.
-fn overview_heights(height: u16, cpu_natural: u16, gpu_full: u16, gpu_count: u16) -> (u16, u16) {
-    let gpu_full = gpu_full + 2; // + borders
-    let gpu_compact = gpu_count.max(1) + 2;
+/// Rows given to each overview section, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverviewPlan {
+    /// CPU and memory panels.
+    system: u16,
+    /// Accelerator panel, borders included.
+    devices: u16,
+    /// History sparklines; 0 when they do not fit.
+    history: u16,
+    /// Top processes (accelerator users first); 0 when they do not fit.
+    processes: u16,
+}
 
-    let history = if height >= MIN_SYSTEM_HEIGHT + gpu_compact + HISTORY_HEIGHT {
-        HISTORY_HEIGHT
+/// Split the overview's `height` so every row is used, in priority order:
+///
+/// 1. one line per accelerator (they scroll if even that does not fit),
+/// 2. a minimal CPU/memory row,
+/// 3. full three-line accelerator rows,
+/// 4. the CPU/memory row's natural height (beyond it the CPU grid scrolls),
+/// 5. history charts, up to [`MAX_HISTORY_HEIGHT`],
+/// 6. everything left to a top-processes list.
+///
+/// No section is padded with empty rows: sizes come from content, and the
+/// only elastic section is the process list (or the charts, when the list
+/// would be too short to be useful).
+fn plan_overview(
+    height: u16,
+    system_natural: u16,
+    devices_full: u16,
+    devices: u16,
+) -> OverviewPlan {
+    /// Give up to `want` of the rows `left`.
+    fn take(left: &mut u16, want: u16) -> u16 {
+        let got = want.min(*left);
+        *left -= got;
+        got
+    }
+    let mut left = height;
+    // A panel with no devices still shows a one-line message.
+    let compact = devices.max(1) + 2;
+    let full = if devices == 0 {
+        compact
+    } else {
+        devices_full + 2
+    };
+
+    let mut device_rows = take(&mut left, compact);
+    let mut system = take(&mut left, MIN_SYSTEM_HEIGHT.min(system_natural));
+    let upgrade = full.saturating_sub(device_rows);
+    if upgrade <= left {
+        device_rows += take(&mut left, upgrade);
+    }
+    system += take(&mut left, system_natural.saturating_sub(system));
+    let mut history = if left >= MIN_HISTORY_HEIGHT {
+        take(&mut left, MAX_HISTORY_HEIGHT)
     } else {
         0
     };
-    let available = height - history;
-    let gpu_wanted = if available >= MIN_SYSTEM_HEIGHT + gpu_full {
-        gpu_full
+    let processes = if left >= MIN_PROCESS_HEIGHT {
+        std::mem::take(&mut left)
     } else {
-        gpu_compact
+        0
     };
-    // The CPU panel scrolls, so it takes whatever the GPUs leave.
-    let system = cpu_natural
-        .min(available.saturating_sub(gpu_wanted))
-        .max(MIN_SYSTEM_HEIGHT);
-    (system, history)
+    // A remainder too small for its own panel goes to a neighbour.
+    if history > 0 {
+        history += left;
+    } else {
+        device_rows += left;
+    }
+    OverviewPlan {
+        system,
+        devices: device_rows,
+        history,
+        processes,
+    }
 }
 
-/// Share of the overview width given to the CPU panel (the rest is memory).
-const CPU_PANEL_PERCENT: u16 = 60;
-
-/// Width of the CPU panel for an overview `width` wide.
-fn cpu_panel_width(width: u16) -> u16 {
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(cpu_memory_split())
-        .split(Rect::new(0, 0, width, 1))[0]
-        .width
-}
-
-fn cpu_memory_split() -> [Constraint; 2] {
-    [
-        Constraint::Percentage(CPU_PANEL_PERCENT),
-        Constraint::Percentage(100 - CPU_PANEL_PERCENT),
-    ]
+/// Width of the memory panel: about a third of the screen, enough for its
+/// bars and labels, never so much that the CPU grid starves. The CPU panel
+/// takes the rest.
+fn memory_panel_width(width: u16) -> u16 {
+    const MIN: u16 = 34;
+    const MAX: u16 = 60;
+    if width < 2 * MIN {
+        return width / 2;
+    }
+    (width / 3).clamp(MIN, MAX)
 }
 
 /// Height the CPU panel wants: borders, the summary line and its grid.
 fn cpu_section_height(app: &App, panel_width: u16) -> u16 {
     let inner = panel_width.saturating_sub(2) as usize;
     let grid = cpu_grid(app.per_core_usage.len(), inner, app.cpu_expanded);
-    (grid.rows as u16 + 3).max(MIN_SYSTEM_HEIGHT)
+    grid.rows as u16 + 3
 }
 
 // ─── System Section (CPU bars + Memory/Swap/Disk) ───────────────────────────
@@ -369,7 +427,10 @@ fn cpu_section_height(app: &App, panel_width: u16) -> u16 {
 fn draw_system_section(frame: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints(cpu_memory_split())
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(memory_panel_width(area.width)),
+        ])
         .split(area);
 
     draw_cpu_bars(frame, app, chunks[0]);
@@ -623,125 +684,126 @@ fn panel_block(focused: bool) -> Block<'static> {
         .border_style(Style::default().fg(if focused { CYAN } else { DARK_GRAY }))
 }
 
-/// Draw memory, swap, and disk usage.
+/// Draw memory, swap, network, disk and temperature, one line each.
 fn draw_memory_section(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(DARK_GRAY))
         .title(Span::styled(" Memory ", Style::default().fg(BLUE).bold()));
-
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    if inner.height == 0 {
-        return;
+    if inner.height > 0 {
+        let lines = memory_lines(app, inner.width, inner.height as usize);
+        frame.render_widget(Paragraph::new(lines), inner);
     }
+}
 
+/// The memory panel's lines for a panel `width` columns wide inside. Lines
+/// beyond the essentials (more disks) fill up to `room` when the panel is
+/// taller than its content; `room` 0 gives just the essentials.
+fn memory_lines(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
     let sys = &app.system;
-    let bar_width = (inner.width as usize).saturating_sub(12);
-
-    let mut lines: Vec<Line> = Vec::new();
-
-    // RAM bar
-    let ram_pct = if sys.memory_total_bytes > 0 {
-        (sys.memory_used_bytes as f64 / sys.memory_total_bytes as f64) * 100.0
-    } else {
-        0.0
+    let width = width as usize;
+    let pct = |used: u64, total: u64| {
+        if total > 0 {
+            used as f64 / total as f64 * 100.0
+        } else {
+            0.0
+        }
     };
-    let (filled, empty) = htop_bar(bar_width, ram_pct);
-    lines.push(Line::from(vec![
-        Span::styled("RAM", Style::default().fg(GREEN).bold()),
-        Span::styled("[", Style::default().fg(DARK_GRAY)),
-        Span::styled(filled, Style::default().fg(pct_color(ram_pct))),
-        Span::styled(empty, Style::default().fg(DARK_GRAY)),
-        Span::styled(
+    let mut lines = vec![
+        labeled_bar(
+            "RAM",
+            GREEN,
+            pct(sys.memory_used_bytes, sys.memory_total_bytes),
             format!(
                 "{}/{}",
                 fmt_bytes(sys.memory_used_bytes),
                 fmt_bytes(sys.memory_total_bytes)
             ),
-            Style::default().fg(WHITE),
+            width,
         ),
-        Span::styled("]", Style::default().fg(DARK_GRAY)),
-    ]));
-
-    // Swap bar
-    let swap_pct = if sys.swap_total_bytes > 0 {
-        (sys.swap_used_bytes as f64 / sys.swap_total_bytes as f64) * 100.0
-    } else {
-        0.0
-    };
-    let (filled, empty) = htop_bar(bar_width, swap_pct);
-    lines.push(Line::from(vec![
-        Span::styled("SWP", Style::default().fg(YELLOW).bold()),
-        Span::styled("[", Style::default().fg(DARK_GRAY)),
-        Span::styled(filled, Style::default().fg(pct_color(swap_pct))),
-        Span::styled(empty, Style::default().fg(DARK_GRAY)),
-        Span::styled(
+        labeled_bar(
+            "SWP",
+            YELLOW,
+            pct(sys.swap_used_bytes, sys.swap_total_bytes),
             format!(
                 "{}/{}",
                 fmt_bytes(sys.swap_used_bytes),
                 fmt_bytes(sys.swap_total_bytes)
             ),
-            Style::default().fg(WHITE),
+            width,
         ),
-        Span::styled("]", Style::default().fg(DARK_GRAY)),
-    ]));
-
-    // Separator
-    lines.push(Line::from(""));
-
-    // Network I/O
-    lines.push(Line::from(vec![
-        Span::styled("NET", Style::default().fg(MAGENTA).bold()),
-        Span::styled(" ▼ ", Style::default().fg(GREEN)),
-        Span::styled(fmt_rate(app.net_rx_rate), Style::default().fg(GREEN)),
-        Span::styled(" ▲ ", Style::default().fg(RED)),
-        Span::styled(fmt_rate(app.net_tx_rate), Style::default().fg(RED)),
-    ]));
-
-    // Disk summary
-    if let Some(disk) = sys.disks.first() {
+        Line::from(vec![
+            Span::styled("NET", Style::default().fg(MAGENTA).bold()),
+            Span::styled(" ▼ ", Style::default().fg(GREEN)),
+            Span::styled(fmt_rate(app.net_rx_rate), Style::default().fg(GREEN)),
+            Span::styled(" ▲ ", Style::default().fg(RED)),
+            Span::styled(fmt_rate(app.net_tx_rate), Style::default().fg(RED)),
+        ]),
+    ];
+    let disk_line = |disk: &plows_exporter::collector::system::DiskInfo| {
         let used = disk.total_bytes.saturating_sub(disk.available_bytes);
-        let disk_pct = if disk.total_bytes > 0 {
-            (used as f64 / disk.total_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-        lines.push(Line::from(vec![
-            Span::styled("DSK", Style::default().fg(CYAN).bold()),
-            Span::styled(
-                format!(
-                    " {}/{} ({:.0}%) {}",
-                    fmt_bytes(used),
-                    fmt_bytes(disk.total_bytes),
-                    disk_pct,
-                    disk.mount_point
-                ),
-                Style::default().fg(WHITE),
+        labeled_bar(
+            "DSK",
+            CYAN,
+            pct(used, disk.total_bytes),
+            format!(
+                "{}/{} {}",
+                fmt_bytes(used),
+                fmt_bytes(disk.total_bytes),
+                disk.mount_point
             ),
-        ]));
-    }
-
-    // Temperatures (if any)
-    if let Some(temp) = sys.temperatures.first() {
+            width,
+        )
+    };
+    lines.extend(sys.disks.first().map(disk_line));
+    let temp = sys.temperatures.first();
+    let essentials = lines.len() + usize::from(temp.is_some());
+    let spare = room.saturating_sub(essentials);
+    lines.extend(sys.disks.iter().skip(1).take(spare).map(disk_line));
+    if let Some(temp) = temp {
         lines.push(Line::from(vec![
             Span::styled("TMP", Style::default().fg(RED).bold()),
             Span::styled(
-                format!(" {}: {:.0}°C", temp.label, temp.current_celsius),
+                truncate_str(
+                    &format!(" {}: {:.0}°C", temp.label, temp.current_celsius),
+                    width.saturating_sub(3),
+                ),
                 Style::default().fg(temp_color(temp.current_celsius as i64)),
             ),
         ]));
     }
+    lines
+}
 
-    let para = Paragraph::new(lines);
-    frame.render_widget(para, inner);
+/// `RAM[||||||        7.4G/172.0G]`: the bar takes what the text leaves.
+fn labeled_bar(
+    label: &'static str,
+    color: Color,
+    pct: f64,
+    text: String,
+    width: usize,
+) -> Line<'static> {
+    let bar = width.saturating_sub(label.len() + 2 + text.chars().count());
+    let (filled, empty) = htop_bar(bar, pct);
+    Line::from(vec![
+        Span::styled(label, Style::default().fg(color).bold()),
+        Span::styled("[", Style::default().fg(DARK_GRAY)),
+        Span::styled(filled, Style::default().fg(pct_color(pct))),
+        Span::styled(empty, Style::default().fg(DARK_GRAY)),
+        Span::styled(text, Style::default().fg(WHITE)),
+        Span::styled("]", Style::default().fg(DARK_GRAY)),
+    ])
 }
 
 // ─── GPU Overview (all GPUs at once) ────────────────────────────────────────
 
 fn draw_gpu_overview(frame: &mut Frame, app: &App, area: Rect) {
-    let title = Span::styled(" GPUs ", Style::default().fg(MAGENTA).bold());
+    let title = Span::styled(
+        format!(" {} ", device_count_label(&app.gpus)),
+        Style::default().fg(MAGENTA).bold(),
+    );
     let block = panel_block(app.overview_focus == OverviewFocus::Gpu);
 
     let inner = block.inner(area);
@@ -751,7 +813,7 @@ fn draw_gpu_overview(frame: &mut Frame, app: &App, area: Rect) {
         let msg = Paragraph::new(Line::from(vec![
             Span::styled("  ⚠ ", Style::default().fg(YELLOW)),
             Span::styled(
-                "No GPUs detected. Check drivers.",
+                "No GPU or TPU detected. Check drivers.",
                 Style::default().fg(GRAY),
             ),
         ]));
@@ -1096,16 +1158,17 @@ fn draw_history_section(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|v| *v as u64)
             .collect();
-        let gpu_util = app
-            .gpus
-            .get(app.selected_gpu)
+        let selected = app.gpus.get(app.selected_gpu);
+        let kind = selected.map_or("GPU", |g| device_kind(g.vendor));
+        let value = selected
             .and_then(|g| g.gpu_utilization_percent)
-            .unwrap_or(0);
+            .map_or_else(|| "N/A".to_string(), |u| format!("{u}%"));
+        let what = if kind == "TPU" { "duty" } else { "util" };
         let sparkline = Sparkline::default()
             .block(
                 Block::default()
                     .title(Span::styled(
-                        format!(" GPU{} {}% ", app.selected_gpu, gpu_util),
+                        format!(" {kind}{} {what} {value} ", app.selected_gpu),
                         Style::default().fg(MAGENTA),
                     ))
                     .borders(Borders::ALL)
@@ -1140,7 +1203,7 @@ fn draw_history_section(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-// ─── GPU Detail Tab ─────────────────────────────────────────────────────────
+// ─── Device Detail Tab ──────────────────────────────────────────────────────
 
 fn apple_engine_line(name: &str, engine: &plows_gpu::EngineMetrics, width: usize) -> Line<'static> {
     let value = |v: Option<f32>, unit: &str| {
@@ -1208,9 +1271,13 @@ fn draw_apple_row(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnapsho
 
 fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
     if app.gpus.is_empty() {
-        let msg = Paragraph::new("No GPUs detected")
+        let msg = Paragraph::new("No GPU or TPU detected")
             .style(Style::default().fg(RED))
-            .block(Block::default().borders(Borders::ALL).title(" GPU Detail "));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Device Detail "),
+            );
         frame.render_widget(msg, area);
         return;
     }
@@ -1336,7 +1403,7 @@ fn draw_gpu_selector(frame: &mut Frame, app: &App, area: Rect) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(DARK_GRAY))
                 .title(Span::styled(
-                    " Select GPU [←/→] ",
+                    " Select device [←/→] ",
                     Style::default().fg(CYAN),
                 )),
         )
@@ -1535,12 +1602,12 @@ fn draw_processes(frame: &mut Frame, app: &App, area: Rect) {
     // Header line
     let header = Line::from(vec![
         Span::styled(format!("{:<7}", "PID"), Style::default().fg(CYAN).bold()),
-        Span::styled(format!("{:<4}", "GPU"), Style::default().fg(MAGENTA).bold()),
+        Span::styled(format!("{:<4}", "DEV"), Style::default().fg(MAGENTA).bold()),
         Span::styled(format!("{:<5}", "TYPE"), Style::default().fg(YELLOW).bold()),
         Span::styled(format!("{:<7}", "CPU%"), Style::default().fg(GREEN).bold()),
         Span::styled(format!("{:<8}", "MEM"), Style::default().fg(BLUE).bold()),
         Span::styled(
-            format!("{:<9}", "GPU MEM"),
+            format!("{:<9}", "DEV MEM"),
             Style::default().fg(MAGENTA).bold(),
         ),
         Span::styled("COMMAND", Style::default().fg(WHITE).bold()),
@@ -1619,44 +1686,43 @@ fn draw_processes(frame: &mut Frame, app: &App, area: Rect) {
 
 // ─── Footer ─────────────────────────────────────────────────────────────────
 
-fn draw_footer(frame: &mut Frame, _app: &App, area: Rect) {
-    let keys = Line::from(vec![
-        Span::styled(" q", Style::default().fg(RED).bold()),
-        Span::styled("/Esc ", Style::default().fg(DARK_GRAY)),
-        Span::styled("Quit", Style::default().fg(GRAY)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled("Tab", Style::default().fg(CYAN).bold()),
-        Span::styled("/1/2 ", Style::default().fg(DARK_GRAY)),
-        Span::styled("Switch View", Style::default().fg(GRAY)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled("←/→", Style::default().fg(GREEN).bold()),
-        Span::styled("/h/l ", Style::default().fg(DARK_GRAY)),
-        Span::styled("GPU", Style::default().fg(GRAY)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled("c/g", Style::default().fg(BLUE).bold()),
-        Span::styled(" ", Style::default().fg(DARK_GRAY)),
-        Span::styled("Focus", Style::default().fg(GRAY)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled("r", Style::default().fg(YELLOW).bold()),
-        Span::styled(" ", Style::default().fg(DARK_GRAY)),
-        Span::styled("Refresh", Style::default().fg(GRAY)),
-        Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
-        Span::styled("?", Style::default().fg(MAGENTA).bold()),
-        Span::styled(" ", Style::default().fg(DARK_GRAY)),
-        Span::styled("Help", Style::default().fg(GRAY)),
-    ]);
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let key = |k: &'static str, color: Color, what: &'static str| {
+        [
+            Span::styled(k, Style::default().fg(color).bold()),
+            Span::styled(format!(" {what}"), Style::default().fg(GRAY)),
+            Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
+        ]
+    };
+    let mut keys = vec![Span::raw(" ")];
+    keys.extend(key("q", RED, "Quit"));
+    keys.extend(key("1-3/Tab", CYAN, "View"));
+    keys.extend(key("←/→", GREEN, "Device"));
+    if app.current_tab == ViewTab::Overview {
+        keys.extend(key("c/g", BLUE, "Focus"));
+        keys.extend(key("e", BLUE, "CPU cores"));
+    }
+    keys.extend(key("?", MAGENTA, "Help"));
+    keys.pop(); // trailing separator
 
-    let info = Line::from(vec![
-        Span::styled(" Plow SMI v0.1.0 ", Style::default().fg(DARK_GRAY)),
-        Span::styled("│ ", Style::default().fg(DARK_GRAY)),
-        Span::styled(
-            "github.com/infervisor/plow-smi",
-            Style::default().fg(DARK_GRAY),
-        ),
-    ]);
-
-    let para = Paragraph::new(vec![keys, info]).style(Style::default().bg(Color::Rgb(30, 30, 46)));
-    frame.render_widget(para, area);
+    let version = format!("Plow SMI v{} ", env!("CARGO_PKG_VERSION"));
+    let keys_width: usize = keys.iter().map(|s| s.content.chars().count()).sum();
+    // The key hints win; the version shows only where there is room.
+    let version_width = if keys_width + version.chars().count() + 2 <= area.width as usize {
+        version.chars().count() as u16
+    } else {
+        0
+    };
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(version_width)])
+        .split(area);
+    let bg = Style::default().bg(Color::Rgb(30, 30, 46));
+    frame.render_widget(Paragraph::new(Line::from(keys)).style(bg), cols[0]);
+    frame.render_widget(
+        Paragraph::new(Span::styled(version, Style::default().fg(DARK_GRAY))).style(bg),
+        cols[1],
+    );
 }
 
 // ─── Help Overlay ───────────────────────────────────────────────────────────
@@ -1685,7 +1751,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  ← / → / h/l ", Style::default().fg(GREEN).bold()),
-            Span::styled("Select GPU", Style::default().fg(WHITE)),
+            Span::styled("Select GPU / TPU", Style::default().fg(WHITE)),
         ]),
         Line::from(vec![
             Span::styled("  r           ", Style::default().fg(YELLOW).bold()),
@@ -1946,23 +2012,58 @@ mod layout_tests {
     }
 
     #[test]
-    fn many_core_box_keeps_all_gpus_visible_in_small_terminal() {
-        // 80x24 terminal → 20 content rows; 256 cores; 8 GPUs.
-        let (system, history) = overview_heights(20, 130, 24, 8);
-        assert_eq!(history, 0, "sparklines dropped before GPUs");
-        assert!(20 - system >= 8 + 2, "every GPU gets a compact row");
+    fn every_row_is_assigned_and_devices_never_get_blank_padding() {
+        for height in [10u16, 20, 32, 45, 60] {
+            for (natural, full, n) in [(11, 3, 1), (40, 24, 8), (8, 0, 0)] {
+                let p = plan_overview(height, natural, full, n);
+                assert_eq!(
+                    p.system + p.devices + p.history + p.processes,
+                    height,
+                    "{height} {p:?}"
+                );
+                if p.processes > 0 {
+                    assert!(p.history >= MAX_HISTORY_HEIGHT, "{p:?}");
+                }
+                if p.history > 0 {
+                    // Charts only appear once devices have their full rows.
+                    assert_eq!(p.devices, if n == 0 { 3 } else { full + 2 }, "{p:?}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn tall_terminal_uses_full_gpu_rows_and_caps_cpu() {
-        let (system, history) = overview_heights(60, 130, 24, 8);
-        assert_eq!(history, HISTORY_HEIGHT);
-        assert!(60 - history - system >= 24 + 2, "full 3-line GPU rows fit");
+    fn one_tpu_on_a_160x45_screen_gives_spare_rows_to_charts_and_processes() {
+        // 42 content rows; CPU/memory need 11, one TPU needs 3 + borders.
+        let p = plan_overview(42, 11, 3, 1);
+        assert_eq!(
+            p,
+            OverviewPlan {
+                system: 11,
+                devices: 5,
+                history: 10,
+                processes: 16,
+            }
+        );
+        // Not enough for a useful process list: the charts keep the rows.
+        let p = plan_overview(30, 11, 3, 1);
+        assert_eq!((p.history, p.processes), (14, 0));
     }
 
     #[test]
-    fn small_core_count_keeps_natural_cpu_height() {
-        let (system, _) = overview_heights(60, 10, 6, 2);
-        assert_eq!(system, 10);
+    fn small_terminal_keeps_every_device_visible() {
+        // 80x24: 21 content rows; 256 cores want 30 rows; 8 GPUs.
+        let p = plan_overview(21, 30, 24, 8);
+        assert_eq!(p.history, 0, "charts go first");
+        assert!(p.devices >= 8 + 2, "a compact row per device: {p:?}");
+        assert!(p.system >= MIN_SYSTEM_HEIGHT, "{p:?}");
+    }
+
+    #[test]
+    fn memory_panel_width_is_clamped() {
+        assert_eq!(memory_panel_width(160), 53);
+        assert_eq!(memory_panel_width(240), 60);
+        assert_eq!(memory_panel_width(100), 34);
+        assert_eq!(memory_panel_width(60), 30);
     }
 }

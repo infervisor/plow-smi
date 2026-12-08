@@ -283,9 +283,14 @@ plow-smi ctl list              # chips, generation, HBM, and why values are miss
 plow-smi export --tpu          # Prometheus, vendor="google"
 ```
 
-In the monitor the CPU panel stays a few lines tall at any core count: a
-summary line, then every core as htop bars, compact `12 ▅▅▏  42` cells or a
-one-character heat map, whichever fits. `e` switches to full per-core bars.
+The monitor sizes every section from its content, so no rows are left blank:
+the CPU panel is a summary line plus every core as htop bars, compact
+`12 ▅▅▏  42` cells or a one-character heat map, whichever fits (`e` switches to
+full per-core bars); the memory panel is fitted to its lines; each GPU or TPU
+gets three lines (one when space is short); history charts take up to ten
+rows; and whatever remains shows the top processes, accelerator users first.
+On small terminals the charts go first, then the CPU grid scrolls, so every
+device stays visible.
 
 ### NixOS
 

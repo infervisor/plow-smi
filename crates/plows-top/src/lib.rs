@@ -6,7 +6,7 @@
 //!
 //! Controls:
 //!   q / Esc      — Quit
-//!   Tab / 1 / 2  — Switch tabs (Overview / GPU Detail)
+//!   Tab / 1-3    — Switch tabs (Overview / Device Detail / Processes)
 //!   ← / → / h/l — Switch between GPUs
 //!   r            — Force refresh
 //!   ?            — Toggle help
@@ -133,7 +133,8 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Res
 
         if last_tick.elapsed() >= TICK_RATE {
             app.tick();
-            if app.current_tab == ViewTab::Processes {
+            // The overview shows a top-processes panel too.
+            if app.current_tab != ViewTab::GpuDetail {
                 app.collect_processes();
             }
             last_tick = Instant::now();
