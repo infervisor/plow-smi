@@ -614,6 +614,7 @@ fn vendor_color(vendor: &str) -> Color {
         "amd" => RED,
         "intel" => BLUE,
         "apple" => MAGENTA,
+        "google" => YELLOW,
         _ => GRAY,
     }
 }

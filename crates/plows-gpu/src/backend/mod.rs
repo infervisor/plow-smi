@@ -4,11 +4,13 @@ mod amd;
 pub(crate) mod apple;
 mod intel;
 mod nvidia;
+mod tpu;
 
 pub use amd::AmdBackend;
 pub use apple::AppleBackend;
 pub use intel::IntelBackend;
 pub use nvidia::NvidiaBackend;
+pub use tpu::{TpuBackend, LIBTPU_PATH_ENV};
 
 /// Cached live metrics for one device index.
 #[derive(Debug, Clone, Default)]

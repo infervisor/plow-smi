@@ -13,9 +13,6 @@ pub mod gpu;
 #[cfg(feature = "system")]
 pub mod system;
 
-#[cfg(feature = "tpu")]
-pub mod tpu;
-
 use async_trait::async_trait;
 
 use crate::error::Result;
@@ -25,7 +22,7 @@ use crate::error::Result;
 pub struct GpuSnapshot {
     /// Device index (0-based).
     pub index: u32,
-    /// Vendor identifier (`"nvidia"`, `"amd"`, or `"intel"`).
+    /// Vendor identifier (`"nvidia"`, `"amd"`, `"intel"`, `"apple"` or `"google"`).
     pub vendor: &'static str,
     /// Hostname of this machine.
     pub hostname: String,

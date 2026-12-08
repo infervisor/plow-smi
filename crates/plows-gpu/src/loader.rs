@@ -2,7 +2,7 @@
 
 use tracing::{info, warn};
 
-use crate::backend::{AmdBackend, IntelBackend, NvidiaBackend};
+use crate::backend::{AmdBackend, IntelBackend, NvidiaBackend, TpuBackend};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
 use crate::metrics::GpuBackend;
@@ -16,7 +16,7 @@ pub struct GpuManager {
 }
 
 impl GpuManager {
-    /// Probe NVIDIA → AMD → Intel independently and keep every success.
+    /// Probe NVIDIA → AMD → Intel → TPU (→ Apple) independently and keep every success.
     pub fn discover() -> Self {
         Self::discover_filtered(|_| true)
     }
@@ -66,6 +66,21 @@ impl GpuManager {
                 }
                 Err(e) => {
                     warn!(error = %e, "Intel backend unavailable");
+                }
+            }
+        }
+
+        if allows(crate::Vendor::Google) {
+            match TpuBackend::try_load() {
+                Ok(b) => {
+                    info!(devices = b.device_count(), "Loaded TPU backend");
+                    backends.push(Box::new(b));
+                }
+                Err(GpuError::NoDevices(reason)) => {
+                    info!(%reason, "No TPU devices");
+                }
+                Err(e) => {
+                    warn!(error = %e, "TPU backend unavailable");
                 }
             }
         }

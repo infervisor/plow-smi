@@ -1,4 +1,4 @@
-//! Unified GPU collector backed by `plows-gpu` (NVML / amdgpu sysfs / Level Zero).
+//! Unified GPU/TPU collector backed by `plows-gpu` (NVML / amdgpu sysfs / Level Zero / libtpu).
 
 use std::sync::Mutex;
 
@@ -20,6 +20,8 @@ pub struct VendorFilter {
     pub intel: bool,
     /// Include Apple Silicon devices.
     pub apple: bool,
+    /// Include Google Cloud TPU chips.
+    pub tpu: bool,
 }
 
 impl VendorFilter {
@@ -30,6 +32,7 @@ impl VendorFilter {
             amd: true,
             intel: true,
             apple: true,
+            tpu: true,
         }
     }
 
@@ -39,13 +42,14 @@ impl VendorFilter {
             Vendor::Amd => self.amd,
             Vendor::Intel => self.intel,
             Vendor::Apple => self.apple,
+            Vendor::Google => self.tpu,
             _ => false,
         }
     }
 
     /// Whether at least one vendor is enabled.
     pub fn any(self) -> bool {
-        self.nvidia || self.amd || self.intel || self.apple
+        self.nvidia || self.amd || self.intel || self.apple || self.tpu
     }
 }
 

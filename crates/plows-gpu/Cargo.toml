@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Cross-platform GPU metrics via runtime dlopen of NVML and Level Zero, and the amdgpu driver's sysfs — no compile-time GPU SDKs"
+description = "Cross-platform GPU and TPU metrics via runtime dlopen of NVML, Level Zero and libtpu, and the amdgpu driver's sysfs — no compile-time SDKs"
 license.workspace = true
 readme = "README.md"
-keywords = ["gpu", "metrics", "nvml", "amdgpu", "level-zero"]
+keywords = ["gpu", "tpu", "metrics", "nvml", "amdgpu"]
 categories = ["hardware-support", "api-bindings"]
 
 [dependencies]
@@ -17,6 +17,10 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+
+# libtpu hands back glibc-malloc'd memory, released with `free`.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 core-foundation-sys = "0.8"
