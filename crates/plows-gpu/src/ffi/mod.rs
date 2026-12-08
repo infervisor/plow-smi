@@ -14,6 +14,11 @@
 pub(crate) mod apple;
 pub mod dynlib;
 pub mod levelzero;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 pub mod libtpu;
 pub mod nvml;

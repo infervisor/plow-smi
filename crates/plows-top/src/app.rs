@@ -37,8 +37,9 @@ pub struct ProcessEntry {
     pub name: String,
     pub cpu_percent: f32,
     pub mem_bytes: u64,
-    /// GPU index if it's a GPU process (None for CPU-only).
-    pub gpu_index: Option<u32>,
+    /// Devices (GPU or TPU indices) the process uses, ascending; empty for
+    /// CPU-only processes.
+    pub devices: Vec<u32>,
     /// GPU memory used (0 if not a GPU process).
     pub gpu_mem_bytes: u64,
     /// Process type: "CPU", "C" (compute), "G" (graphics), "C+G".
@@ -307,7 +308,20 @@ impl App {
                 .with_memory(),
         );
 
+        // One row per process: a workload spread over eight chips lists
+        // them together (`0-7`) instead of filling eight rows.
         for gp in &gpu_procs {
+            if let Some(e) = entries
+                .iter_mut()
+                .find(|e: &&mut ProcessEntry| e.pid == gp.pid)
+            {
+                e.devices.push(gp.gpu_index);
+                e.gpu_mem_bytes += gp.gpu_memory_bytes;
+                if e.proc_type != gp.process_type {
+                    e.proc_type = "C+G".into();
+                }
+                continue;
+            }
             let (name, cpu, mem) = if let Some(proc) = self.sysinfo.process(Pid::from_u32(gp.pid)) {
                 (
                     proc.name().to_string_lossy().to_string(),
@@ -323,10 +337,14 @@ impl App {
                 name,
                 cpu_percent: cpu,
                 mem_bytes: mem,
-                gpu_index: Some(gp.gpu_index),
+                devices: vec![gp.gpu_index],
                 gpu_mem_bytes: gp.gpu_memory_bytes,
                 proc_type: gp.process_type.clone(),
             });
+        }
+        for e in &mut entries {
+            e.devices.sort_unstable();
+            e.devices.dedup();
         }
 
         // Top CPU processes (sorted by CPU%, top 30 non-GPU)
@@ -348,7 +366,7 @@ impl App {
             name: proc.name().to_string_lossy().into_owned(),
             cpu_percent: proc.cpu_usage(),
             mem_bytes: proc.memory(),
-            gpu_index: None,
+            devices: Vec::new(),
             gpu_mem_bytes: 0,
             proc_type: "CPU".into(),
         }));
@@ -356,7 +374,7 @@ impl App {
         // Sort final list: GPU processes at top (sorted by GPU mem), then CPU (sorted by CPU%)
         entries.sort_by(|a, b| {
             // GPU processes first
-            match (a.gpu_index.is_some(), b.gpu_index.is_some()) {
+            match (!a.devices.is_empty(), !b.devices.is_empty()) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
                 (true, true) => b.gpu_mem_bytes.cmp(&a.gpu_mem_bytes),

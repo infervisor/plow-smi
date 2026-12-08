@@ -132,6 +132,14 @@ impl GpuManager {
         out
     }
 
+    /// Wait (at most `timeout` per backend) for values sampled in the
+    /// background, for one-shot readers. See [`GpuBackend::wait_ready`].
+    pub fn wait_ready(&mut self, timeout: std::time::Duration) {
+        for b in &mut self.backends {
+            b.wait_ready(timeout);
+        }
+    }
+
     /// Refresh live metrics on every backend.
     pub fn refresh_all(&mut self) {
         for b in &mut self.backends {

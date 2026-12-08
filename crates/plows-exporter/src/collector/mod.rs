@@ -57,6 +57,9 @@ pub struct GpuSnapshot {
     /// Why some live values are missing, when the backend knows (for example
     /// a TPU with no workload running).
     pub notice: Option<String>,
+    /// One-word telemetry state for compact displays (`"live"`, `"idle"`,
+    /// `"no lib"`...), when the backend reports one.
+    pub state: Option<&'static str>,
 }
 
 impl GpuSnapshot {
@@ -87,6 +90,7 @@ impl GpuSnapshot {
             fan_speed: None,
             soc: None,
             notice: None,
+            state: None,
         }
     }
 }

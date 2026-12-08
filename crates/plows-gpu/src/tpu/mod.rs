@@ -167,16 +167,20 @@ fn probe(dir: &Path, addr: &str) -> Option<Chip> {
             dev_nodes.push(format!("/dev/vfio/{group}"));
             dev_nodes.push(format!("/dev/vfio/noiommu-{group}"));
         }
+        // Kernels with VFIO device cdevs (6.6+) also offer
+        // /dev/vfio/devices/vfioN, listed under <pci dir>/vfio-dev.
+        dev_nodes.extend(
+            class_devices(&dir.join("vfio-dev"), "vfio")
+                .into_iter()
+                .map(|n| format!("/dev/vfio/devices/{n}")),
+        );
     }
     // Class devices sit under their parent: <pci dir>/accel/accelN.
-    if let Ok(nodes) = fs::read_dir(dir.join("accel")) {
-        let mut names: Vec<String> = nodes
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| n.starts_with("accel"))
-            .collect();
-        names.sort();
-        dev_nodes.extend(names.into_iter().map(|n| format!("/dev/{n}")));
-    }
+    dev_nodes.extend(
+        class_devices(&dir.join("accel"), "accel")
+            .into_iter()
+            .map(|n| format!("/dev/{n}")),
+    );
     Some(Chip {
         pci_addr: addr.to_string(),
         generation,
@@ -187,6 +191,19 @@ fn probe(dir: &Path, addr: &str) -> Option<Chip> {
         numa_node: read_trim(&dir.join("numa_node")).and_then(|s| s.parse().ok()),
         dev_nodes,
     })
+}
+
+/// Sorted names under `dir` that start with `prefix`.
+fn class_devices(dir: &Path, prefix: &str) -> Vec<String> {
+    let Ok(nodes) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = nodes
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
 }
 
 /// Whether a workload has the chip open, read without privileges.
@@ -224,11 +241,13 @@ pub struct HolderScan {
 
 /// Like [`holders`], also counting processes that could not be inspected.
 pub fn scan_holders(root: &Path, chips: &[Chip]) -> HolderScan {
-    let by_node: HashMap<&str, usize> = chips
-        .iter()
-        .enumerate()
-        .flat_map(|(i, c)| c.dev_nodes.iter().map(move |n| (n.as_str(), i)))
-        .collect();
+    // A node may open several chips (functions sharing an IOMMU group).
+    let mut by_node: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, chip) in chips.iter().enumerate() {
+        for node in &chip.dev_nodes {
+            by_node.entry(node.as_str()).or_default().push(i);
+        }
+    }
     let mut scan = HolderScan::default();
     if by_node.is_empty() {
         return scan;
@@ -246,7 +265,9 @@ pub fn scan_holders(root: &Path, chips: &[Chip]) -> HolderScan {
         };
         let held: BTreeSet<usize> = fds
             .filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
-            .filter_map(|target| by_node.get(target.to_str()?).copied())
+            .filter_map(|target| by_node.get(target.to_str()?))
+            .flatten()
+            .copied()
             .collect();
         if !held.is_empty() {
             scan.holders.push(Holder {
@@ -267,9 +288,30 @@ pub fn mapped_libtpu(root: &Path, pid: u32) -> Option<PathBuf> {
     let maps = fs::read_to_string(proc_dir.join("maps")).ok()?;
     let path = maps
         .lines()
-        .filter_map(|line| line.split_whitespace().nth(5))
-        .find(|path| is_libtpu(path))?;
-    Some(proc_dir.join("root").join(path.trim_start_matches('/')))
+        .filter_map(maps_path)
+        .find(|path| is_libtpu(path))?
+        .trim_start_matches('/');
+    // Through the process's root when this user may (another container);
+    // a process that is not dumpable hides it, but shares the host's view
+    // when it runs in the host's mount namespace.
+    let via_proc = proc_dir.join("root").join(path);
+    if via_proc.is_file() {
+        Some(via_proc)
+    } else {
+        Some(root.join(path)).filter(|p| p.is_file())
+    }
+}
+
+/// The path column of a `/proc/<pid>/maps` line: everything after the fifth
+/// field, so paths containing spaces stay whole.
+fn maps_path(line: &str) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_start();
+        rest = &rest[rest.find(char::is_whitespace)?..];
+    }
+    let path = rest.trim();
+    path.starts_with('/').then_some(path)
 }
 
 /// Matches `libtpu.so` and versioned names such as `libtpu.so.1`, never
@@ -351,6 +393,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn maps_paths_keep_spaces() {
+        let line = "7f00-7f01 r-xp 00000000 08:01 42    /opt/my env/libtpu/libtpu.so";
+        assert_eq!(maps_path(line), Some("/opt/my env/libtpu/libtpu.so"));
+        assert_eq!(maps_path("7f00-7f01 rw-p 00000000 00:00 0 "), None);
+        assert_eq!(maps_path("7f00-7f01 rw-p 00000000 00:00 0   [heap]"), None);
+    }
+
+    #[test]
+    fn vfio_cdevs_and_shared_groups_find_every_holder() {
+        let host = FakeHost::new("tpu-cdev");
+        tpu(&host, "0000:00:05.0", "0x006f", Node::Vfio(2));
+        tpu(&host, "0000:00:06.0", "0x006f", Node::Vfio(2));
+        host.write(
+            "sys/bus/pci/devices/0000:00:05.0/vfio-dev/vfio0/dev",
+            "511:0\n",
+        );
+        let chips = discover(&host.root).unwrap();
+        assert!(chips[0]
+            .dev_nodes
+            .contains(&"/dev/vfio/devices/vfio0".to_string()));
+        host.symlink("proc/10/fd/3", "/dev/vfio/devices/vfio0");
+        // Both chips share IOMMU group 2: holding it holds both.
+        host.symlink("proc/11/fd/3", "/dev/vfio/2");
+        let found = holders(&host.root, &chips);
+        assert_eq!(
+            found,
+            [
+                Holder {
+                    pid: 10,
+                    chips: vec![0]
+                },
+                Holder {
+                    pid: 11,
+                    chips: vec![0, 1]
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn discovers_chips_in_pci_order_with_their_device_nodes() {
         let host = FakeHost::new("tpu-discover");
         tpu(&host, "0000:00:06.0", "0x006f", Node::Vfio(3));
@@ -416,10 +498,17 @@ pub(crate) mod tests {
                 },
             ]
         );
+        // Nothing at that path (yet): no candidate.
+        assert_eq!(mapped_libtpu(&host.root, 100), None);
+        // Seen from the host when the process root is not readable...
+        let lib = "venv/lib/python3.12/site-packages/libtpu/libtpu.so";
+        host.write(lib, "elf");
+        assert_eq!(mapped_libtpu(&host.root, 100), Some(host.root.join(lib)));
+        // ...and through the process's root when it is.
+        host.write(&format!("proc/100/root/{lib}"), "elf");
         assert_eq!(
-            mapped_libtpu(&host.root, 100).unwrap(),
-            host.root
-                .join("proc/100/root/venv/lib/python3.12/site-packages/libtpu/libtpu.so")
+            mapped_libtpu(&host.root, 100),
+            Some(host.root.join("proc/100/root").join(lib))
         );
         assert_eq!(mapped_libtpu(&host.root, 200), None);
         assert!(is_libtpu("/x/libtpu.so.1") && !is_libtpu("/x/libtpu_other.so"));

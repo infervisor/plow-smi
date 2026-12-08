@@ -163,10 +163,24 @@ pub trait GpuBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Block for at most `timeout` until values sampled in the background
+    /// are available, then refresh. For one-shot readers; an interactive
+    /// monitor shows the backend's notice instead of waiting. Backends that
+    /// read synchronously return at once.
+    fn wait_ready(&mut self, _timeout: std::time::Duration) {}
+
     /// Why some live values of device `id` are missing, when the backend
     /// knows (for example, a TPU with no workload running). `None` when the
     /// device reports everything it can.
     fn telemetry_notice(&self, id: usize) -> Option<String> {
+        let _ = id;
+        None
+    }
+
+    /// A one-word telemetry state for device `id` (`"live"`, `"idle"`,
+    /// `"no lib"`...), for compact displays. `None` when the backend has
+    /// nothing to say beyond its values.
+    fn telemetry_state(&self, id: usize) -> Option<&'static str> {
         let _ = id;
         None
     }

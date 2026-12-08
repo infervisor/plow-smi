@@ -75,7 +75,14 @@ process holds a chip, prefers the library that process mapped (so SDK and
 runtime versions match), and publishes immutable samples for `refresh()`. The
 SDK table has no public header; the 12-entry prefix every release shares is
 declared, and libtpu-allocated metrics are freed only after their layout is
-verified against the values libtpu returned.
+verified against the values libtpu returned. The module exists only on 64-bit
+little-endian glibc targets, the layout Google ships. Values map onto the
+chips the reading runtime holds (`metric_targets`, then `per_chip`); when
+holders with different chip sets make that ambiguous, nothing is attributed.
+The backend never blocks: `try_load` returns at once and
+`GpuBackend::wait_ready` lets one-shot callers (`ctl list`) wait for the first
+sample. Dropping it waits at most 2 s for the sampler, then detaches it, so a
+slow library call cannot hold up a terminal restore.
 
 **AMD without FFI:** NVIDIA's driver is closed, so NVML is the only way in. The
 `amdgpu` driver is open and publishes telemetry and controls as sysfs files, which

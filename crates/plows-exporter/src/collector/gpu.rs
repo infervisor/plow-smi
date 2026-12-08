@@ -224,6 +224,7 @@ impl Collector for GpuCollector {
                 snap.fan_speed = m.fan_speed.map(|f| f as u32);
                 snap.soc = m.soc;
                 snap.notice = backend.telemetry_notice(id);
+                snap.state = backend.telemetry_state(id);
 
                 debug!(
                     index = snap.index,

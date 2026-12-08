@@ -33,9 +33,13 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(10);
 /// Wait before trying again after every candidate library failed.
 const RETRY_LOAD_AFTER: Duration = Duration::from_secs(60);
-/// Longest [`TpuBackend::try_load`] waits for the first sample, so one-shot
-/// callers see live values. Immediate when no workload holds a chip.
-const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(15);
+/// Longest a dropped backend waits for its sampler to stop. A sampler stuck
+/// in a slow library call is detached rather than holding up the caller's
+/// exit (a terminal monitor restores the terminal only after this).
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+/// Values per chip a metric may carry: one, or one per TensorCore on chips
+/// with two (v2, v3, v4 and v5p).
+const MAX_VALUES_PER_CHIP: usize = 2;
 
 /// libtpu runtime metric names.
 const DUTY_CYCLE: &str = "duty_cycle_pct";
@@ -66,6 +70,8 @@ enum Status {
     Unavailable(String),
     /// Metrics are being read.
     Live,
+    /// The sampler has published before but not recently.
+    Stale,
     /// This build cannot load libtpu.
     Unsupported,
 }
@@ -88,19 +94,34 @@ pub struct TpuBackend {
     identities: Vec<GpuDevice>,
     current: Arc<Sample>,
     latest: Published,
-    _sampler: Option<Sampler>,
+    sampler: Option<Sampler>,
 }
 
 struct Sampler {
     stop: mpsc::Sender<()>,
+    /// Disconnects when the thread exits. (A `Mutex` only to make the
+    /// backend `Sync`; it is used from `drop` alone.)
+    done: Mutex<mpsc::Receiver<()>>,
+    /// Signalled after the first sample; taken by [`GpuBackend::wait_ready`].
+    first: Option<Mutex<mpsc::Receiver<()>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let stopped = self.done.get_mut().map_or(true, |done| {
+            !matches!(
+                done.recv_timeout(SHUTDOWN_WAIT),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        });
+        match self.thread.take() {
+            Some(thread) if stopped => {
+                let _ = thread.join();
+            }
+            // Detached: it exits at its next stop check, or with the process.
+            _ => tracing::debug!("TPU sampler still busy; not waiting for it"),
         }
     }
 }
@@ -130,10 +151,17 @@ impl TpuBackend {
             identities,
             current: Arc::new(current),
             latest,
-            _sampler: sampler,
+            sampler,
         };
         backend.refresh();
         Ok(backend)
+    }
+
+    /// Chips on this host as devices, without starting the metrics sampler
+    /// (for callers that only need identities, such as capability reports).
+    pub fn discover_devices() -> Result<Vec<GpuDevice>> {
+        let chips = tpu::discover(&crate::amdgpu::host_root())?;
+        Ok(chips.iter().enumerate().map(identity).collect())
     }
 
     /// Generation of chip `id`.
@@ -143,6 +171,72 @@ impl TpuBackend {
 
     fn chip(&self, id: usize) -> Option<&ChipSample> {
         self.current.chips.get(id)
+    }
+
+    /// A one-word state for chip `id` and, when values are missing, why.
+    fn chip_state(&self, id: usize) -> Option<(&'static str, Option<String>)> {
+        if id >= self.chips.len() {
+            return None;
+        }
+        let live = self
+            .chip(id)
+            .is_some_and(|c| c.duty_cycle.is_some() || c.hbm_used.is_some());
+        if live {
+            return Some(("live", None));
+        }
+        // Statuses about a workload describe the chips it holds; a chip no
+        // process holds is simply idle, whatever happens on its neighbours.
+        let unheld = self.current.held.get(id) == Some(&false);
+        let (word, why) = match &self.current.status {
+            Status::NoLibrary { .. } | Status::Unavailable(_) | Status::Live if unheld => (
+                "idle",
+                "idle: no workload is using this TPU; live metrics appear while one runs".into(),
+            ),
+            Status::Starting => ("wait", "waiting for the first TPU sample".into()),
+            Status::Idle { uncertain: false } => (
+                "idle",
+                "idle: no workload is using this TPU; live metrics appear while one runs".into(),
+            ),
+            Status::Idle { uncertain: true } => (
+                "idle?",
+                "no visible workload holds this TPU \
+                 (other users' processes need root to inspect)"
+                    .into(),
+            ),
+            Status::NoLibrary { pids } if pids.is_empty() => (
+                "no lib",
+                format!(
+                    "a workload holds the TPU but its process is not visible and no \
+                     libtpu.so was found; set {LIBTPU_PATH_ENV} or run as root"
+                ),
+            ),
+            Status::NoLibrary { pids } => (
+                "no lib",
+                format!(
+                    "workload {} holds the TPU but no usable libtpu.so was found; \
+                     set {LIBTPU_PATH_ENV}",
+                    pid_list(pids)
+                ),
+            ),
+            Status::Unavailable(e) => ("error", format!("libtpu runtime metrics unavailable: {e}")),
+            Status::Live if self.current.held.get(id) == Some(&true) => (
+                "held",
+                "the workload's metrics cannot be attributed to this chip".into(),
+            ),
+            Status::Live => ("unused", "not used by the running workload".into()),
+            Status::Stale => (
+                "stale",
+                format!(
+                    "TPU metrics stopped updating (no sample for over {}s)",
+                    STALE_AFTER.as_secs()
+                ),
+            ),
+            Status::Unsupported => (
+                "n/a",
+                "this build cannot load libtpu (needs a 64-bit little-endian glibc build)".into(),
+            ),
+        };
+        Some((word, Some(why)))
     }
 }
 
@@ -173,16 +267,29 @@ impl GpuBackend for TpuBackend {
     }
 
     fn refresh(&mut self) {
-        let fresh = self.latest.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .filter(|(at, _)| at.elapsed() < STALE_AFTER)
-                .map(|(_, s)| Arc::clone(s))
-        });
-        if let Some(fresh) = fresh {
-            self.current = fresh;
-        } else if self._sampler.is_some() {
-            self.current = Arc::new(Sample::default());
+        let latest = self.latest.lock().ok().and_then(|slot| slot.clone());
+        match latest {
+            Some((at, sample)) if at.elapsed() < STALE_AFTER => self.current = sample,
+            Some(_) => {
+                self.current = Arc::new(Sample {
+                    status: Status::Stale,
+                    ..Sample::default()
+                })
+            }
+            None if self.sampler.is_some() => self.current = Arc::new(Sample::default()),
+            None => {}
         }
+    }
+
+    /// Wait for the sampler's first reading (a library load can take
+    /// seconds), so one-shot callers see live values.
+    fn wait_ready(&mut self, timeout: Duration) {
+        if let Some(first) = self.sampler.as_mut().and_then(|s| s.first.take()) {
+            if let Ok(first) = first.into_inner() {
+                let _ = first.recv_timeout(timeout);
+            }
+        }
+        self.refresh();
     }
 
     /// Duty cycle: the share of time the TensorCores were executing.
@@ -227,38 +334,11 @@ impl GpuBackend for TpuBackend {
     }
 
     fn telemetry_notice(&self, id: usize) -> Option<String> {
-        if id >= self.chips.len() {
-            return None;
-        }
-        let live = self
-            .chip(id)
-            .is_some_and(|c| c.duty_cycle.is_some() || c.hbm_used.is_some());
-        if live {
-            return None;
-        }
-        Some(match &self.current.status {
-            Status::Starting => "waiting for the first TPU sample".into(),
-            Status::Idle { uncertain: false } => {
-                "idle: no workload is using this TPU; live metrics appear while one runs".into()
-            }
-            Status::Idle { uncertain: true } => "no visible workload holds this TPU \
-                 (other users' processes need root to inspect)"
-                .into(),
-            Status::NoLibrary { pids } if pids.is_empty() => format!(
-                "a workload holds the TPU but its process is not visible and no libtpu.so \
-                 was found; set {LIBTPU_PATH_ENV} or run as root"
-            ),
-            Status::NoLibrary { pids } => format!(
-                "workload {} holds the TPU but no usable libtpu.so was found; set {LIBTPU_PATH_ENV}",
-                pid_list(pids)
-            ),
-            Status::Unavailable(e) => format!("libtpu runtime metrics unavailable: {e}"),
-            Status::Live if self.current.held.get(id) == Some(&true) => {
-                "the workload's metrics cannot be attributed to this chip".into()
-            }
-            Status::Live => "not used by the running workload".into(),
-            Status::Unsupported => "this build cannot load libtpu (needs glibc)".into(),
-        })
+        self.chip_state(id)?.1
+    }
+
+    fn telemetry_state(&self, id: usize) -> Option<&'static str> {
+        Some(self.chip_state(id)?.0)
     }
 
     /// Processes holding a chip's device node open. Per-process HBM is not
@@ -278,13 +358,20 @@ impl GpuBackend for TpuBackend {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 fn start_sampler(root: PathBuf, chips: Vec<Chip>, latest: Published) -> Result<Option<Sampler>> {
     let (stop, stopping) = mpsc::channel();
     let (first_tx, first) = mpsc::sync_channel(1);
+    let (done_tx, done) = mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("plows-tpu-sampler".into())
         .spawn(move || {
+            let _done = done_tx;
             let mut state = SamplerState::new(root, chips);
             loop {
                 let started = Instant::now();
@@ -303,23 +390,33 @@ fn start_sampler(root: PathBuf, chips: Vec<Chip>, latest: Published) -> Result<O
             }
         })
         .map_err(|e| GpuError::InitializationFailed(e.to_string()))?;
-    let sampler = Sampler {
+    // Never wait here: a slow library load only delays live values.
+    Ok(Some(Sampler {
         stop,
+        done: Mutex::new(done),
+        first: Some(Mutex::new(first)),
         thread: Some(thread),
-    };
-    // A slow library load only delays live values; discovery still succeeds.
-    let _ = first.recv_timeout(FIRST_SAMPLE_WAIT);
-    Ok(Some(sampler))
+    }))
 }
 
 /// libtpu can only be loaded by a glibc build (static musl cannot `dlopen`):
 /// chips are still listed, without live metrics.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+)))]
 fn start_sampler(_: PathBuf, _: Vec<Chip>, _: Published) -> Result<Option<Sampler>> {
     Ok(None)
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 struct SamplerState {
     root: PathBuf,
     chips: Vec<Chip>,
@@ -328,7 +425,12 @@ struct SamplerState {
     failed: Option<(Vec<Holder>, Instant)>,
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 impl SamplerState {
     fn new(root: PathBuf, chips: Vec<Chip>) -> Self {
         Self {
@@ -357,12 +459,14 @@ impl SamplerState {
             status: Status::Starting,
             libtpu_version: None,
         };
-        if !sample.held.contains(&true) {
+        // Only chips sysfs cannot vouch for (v2-v4) depend on the /proc scan.
+        let uncertain = scan.unreadable > 0 && in_use.contains(&None);
+        // An explicit library lets an unprivileged user read another user's
+        // workload on chips sysfs cannot vouch for.
+        let probing = !sample.held.contains(&true);
+        if probing && !(uncertain && override_path().is_some()) {
             // Nothing to read until a workload starts; a loaded SDK stays loaded.
-            // Only chips sysfs cannot vouch for depend on the /proc scan.
-            sample.status = Status::Idle {
-                uncertain: scan.unreadable > 0 && in_use.contains(&None),
-            };
+            sample.status = Status::Idle { uncertain };
             return sample;
         }
         if self.sdk.is_none() {
@@ -376,6 +480,12 @@ impl SamplerState {
         };
         sample.libtpu_version = sdk.version().map(str::to_string);
 
+        let targets = if probing {
+            // Holders unknown: only values covering every chip are used.
+            Some((0..n).collect())
+        } else {
+            metric_targets(&sample.held, &scan.holders)
+        };
         let mut error = None;
         let mut read = |name: &str, combine: Combine| -> Vec<Option<f64>> {
             let values = match sdk.metric(name) {
@@ -387,9 +497,7 @@ impl SamplerState {
                 }
             };
             let values: Vec<Option<f64>> = values.iter().map(|v| parse_value(v)).collect();
-            // Values that do not cover every chip belong to the chips held.
-            let held = (!values.len().is_multiple_of(n.max(1))).then_some(scan.holders.as_slice());
-            per_chip(&values, n, held, combine)
+            per_chip(&values, n, targets.as_deref(), combine)
         };
         let duty = read(DUTY_CYCLE, Combine::Mean);
         let used = read(HBM_USED, Combine::Sum);
@@ -404,6 +512,7 @@ impl SamplerState {
             .iter()
             .any(|c| c.duty_cycle.is_some() || c.hbm_used.is_some());
         sample.status = match error {
+            _ if probing && !any => Status::Idle { uncertain },
             Some(e) if !any => Status::Unavailable(e),
             _ => Status::Live,
         };
@@ -445,12 +554,15 @@ impl SamplerState {
 
 /// Libraries to try, best first: the explicit override, then the library each
 /// workload mapped, then standard install locations.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 fn candidates(root: &Path, holders: &[Holder]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os(LIBTPU_PATH_ENV).filter(|p| !p.is_empty()) {
-        out.push(PathBuf::from(p));
-    }
+    out.extend(override_path());
     out.extend(
         holders
             .iter()
@@ -492,29 +604,55 @@ enum Combine {
     Sum,
 }
 
-/// Spread device-ordered values onto chips.
+/// The library named by [`LIBTPU_PATH_ENV`], if set.
+fn override_path() -> Option<PathBuf> {
+    std::env::var_os(LIBTPU_PATH_ENV)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The chips a workload's metrics describe, in device order, or `None` when
+/// that cannot be known.
 ///
-/// libtpu reports one value per chip, or per TensorCore on chips with two.
-/// The values cover every chip, or, when a workload was given a subset
-/// (`TPU_VISIBLE_CHIPS`), the chips it holds. With several holders the subset
-/// is ambiguous, so nothing is attributed rather than guessed.
+/// The SDK reads one runtime's metrics, which cover the chips that runtime
+/// holds. That set is known when every holder holds the same chips (one
+/// workload, or a parent and the children that inherited its device fds),
+/// and it is everything sysfs reports as held. With no visible holder (other
+/// users' processes) sysfs alone tells which chips are held. Holders with
+/// different chip sets, or chips held by a process this user cannot see
+/// next to one it can, make the attribution ambiguous.
+fn metric_targets(held: &[bool], holders: &[Holder]) -> Option<Vec<usize>> {
+    let held: Vec<usize> = (0..held.len()).filter(|&i| held[i]).collect();
+    let mut sets: Vec<&[usize]> = holders.iter().map(|h| h.chips.as_slice()).collect();
+    sets.sort_unstable();
+    sets.dedup();
+    match sets.as_slice() {
+        [] => Some(held),
+        [only] if *only == held.as_slice() => Some(held),
+        _ => None,
+    }
+}
+
+/// Spread device-ordered values onto the `targets` chips.
+///
+/// libtpu reports one value per chip, or per TensorCore on chips with two,
+/// for the chips the reading runtime holds. Anything else (no targets, a
+/// count that does not divide evenly, more values per chip than a chip has
+/// cores) is left unattributed rather than guessed.
 fn per_chip(
     values: &[Option<f64>],
     n_chips: usize,
-    holders: Option<&[Holder]>,
+    targets: Option<&[usize]>,
     combine: Combine,
 ) -> Vec<Option<f64>> {
     let mut out = vec![None; n_chips];
-    let all: Vec<usize> = (0..n_chips).collect();
-    let targets: &[usize] = match holders {
-        None => &all,
-        Some([only]) => &only.chips,
-        Some(_) => return out,
+    let Some(targets) = targets.filter(|t| !t.is_empty()) else {
+        return out;
     };
-    if values.is_empty() || targets.is_empty() || !values.len().is_multiple_of(targets.len()) {
+    let per = values.len() / targets.len();
+    if per == 0 || per > MAX_VALUES_PER_CHIP || per * targets.len() != values.len() {
         return out;
     }
-    let per = values.len() / targets.len();
     for (group, &chip) in values.chunks(per).zip(targets) {
         let Some(group) = group.iter().copied().collect::<Option<Vec<f64>>>() else {
             continue;
@@ -557,57 +695,83 @@ mod tests {
         v.iter().map(|&x| Some(x)).collect()
     }
 
+    fn holder(pid: u32, chips: &[usize]) -> Holder {
+        Holder {
+            pid,
+            chips: chips.to_vec(),
+        }
+    }
+
     #[test]
     fn values_map_onto_chips_per_chip_or_per_core() {
+        let all: &[usize] = &[0, 1];
         assert_eq!(
-            per_chip(&vals(&[10.0, 20.0]), 2, None, Combine::Mean),
+            per_chip(&vals(&[10.0, 20.0]), 2, Some(all), Combine::Mean),
             [Some(10.0), Some(20.0)]
         );
         // Two TensorCores per chip.
         assert_eq!(
-            per_chip(&vals(&[10.0, 30.0, 0.0, 50.0]), 2, None, Combine::Mean),
+            per_chip(&vals(&[10.0, 30.0, 0.0, 50.0]), 2, Some(all), Combine::Mean),
             [Some(20.0), Some(25.0)]
         );
         assert_eq!(
-            per_chip(&vals(&[1.0, 2.0, 3.0, 4.0]), 2, None, Combine::Sum),
+            per_chip(&vals(&[1.0, 2.0, 3.0, 4.0]), 2, Some(all), Combine::Sum),
             [Some(3.0), Some(7.0)]
         );
         // An unparsable value leaves only its chip empty.
         assert_eq!(
-            per_chip(&[None, Some(5.0)], 2, None, Combine::Sum),
+            per_chip(&[None, Some(5.0)], 2, Some(all), Combine::Sum),
             [None, Some(5.0)]
+        );
+        // Uneven, too many per chip, none, or no targets: nothing is guessed.
+        let none = [None; 2];
+        assert_eq!(
+            per_chip(&vals(&[1.0, 2.0, 3.0]), 2, Some(all), Combine::Sum),
+            none
+        );
+        assert_eq!(per_chip(&vals(&[1.0; 6]), 2, Some(all), Combine::Sum), none);
+        assert_eq!(per_chip(&[], 2, Some(all), Combine::Sum), none);
+        assert_eq!(per_chip(&vals(&[1.0, 2.0]), 2, None, Combine::Sum), none);
+    }
+
+    #[test]
+    fn a_subset_workload_on_a_two_core_chip_host_maps_onto_its_own_chips() {
+        // v5p-8: 4 chips, a workload with TPU_VISIBLE_CHIPS=2,3. Duty cycle has
+        // one value per chip, HBM one per TensorCore: both land on chips 2 and 3.
+        let held = [false, false, true, true];
+        let targets = metric_targets(&held, &[holder(9, &[2, 3])]);
+        assert_eq!(targets.as_deref(), Some(&[2, 3][..]));
+        assert_eq!(
+            per_chip(&vals(&[40.0, 60.0]), 4, targets.as_deref(), Combine::Mean),
+            [None, None, Some(40.0), Some(60.0)]
+        );
+        assert_eq!(
+            per_chip(
+                &vals(&[1.0, 2.0, 3.0, 4.0]),
+                4,
+                targets.as_deref(),
+                Combine::Sum
+            ),
+            [None, None, Some(3.0), Some(7.0)]
         );
     }
 
     #[test]
-    fn a_subset_maps_onto_the_only_holder_and_never_guesses() {
-        let one = [Holder {
-            pid: 9,
-            chips: vec![1, 3],
-        }];
+    fn targets_follow_the_held_chips_and_never_guess() {
+        // A parent and a child sharing its device fd are one workload.
         assert_eq!(
-            per_chip(&vals(&[7.0, 8.0]), 4, Some(&one), Combine::Mean),
-            [None, Some(7.0), None, Some(8.0)]
+            metric_targets(&[true, false], &[holder(1, &[0]), holder(2, &[0])]),
+            Some(vec![0])
         );
-        let two = [
-            Holder {
-                pid: 9,
-                chips: vec![0],
-            },
-            Holder {
-                pid: 10,
-                chips: vec![1, 2],
-            },
-        ];
+        // Two workloads on different chips: whose metrics these are is unknown.
         assert_eq!(
-            per_chip(&vals(&[7.0, 8.0]), 4, Some(&two), Combine::Mean),
-            [None; 4]
+            metric_targets(&[true; 4], &[holder(1, &[0, 1]), holder(2, &[2, 3])]),
+            None
         );
-        assert_eq!(
-            per_chip(&vals(&[1.0, 2.0, 3.0]), 2, None, Combine::Sum),
-            [None; 2]
-        );
-        assert_eq!(per_chip(&[], 2, None, Combine::Sum), [None; 2]);
+        // A visible holder of chip 0, and chip 1 held by someone unseen.
+        assert_eq!(metric_targets(&[true, true], &[holder(1, &[0])]), None);
+        // Only sysfs knows (other users' processes): the held chips.
+        assert_eq!(metric_targets(&[false, true, true], &[]), Some(vec![1, 2]));
     }
 
     #[test]
@@ -628,12 +792,17 @@ mod tests {
                     libtpu_version: None,
                 }),
                 latest: Arc::new(Mutex::new(None)),
-                _sampler: None,
+                sampler: None,
             };
             (shown.telemetry_notice(0), shown.telemetry_notice(1))
         };
-        b.refresh();
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        b.wait_ready(Duration::from_secs(15));
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            target_pointer_width = "64",
+            target_endian = "little"
+        ))]
         assert!(b.telemetry_notice(0).unwrap().starts_with("idle"));
 
         let none = vec![ChipSample::default(); 2];
@@ -660,6 +829,15 @@ mod tests {
             vec![true; 2],
         );
         assert!(lib.unwrap().contains("pids 1, 2, 3 (+1)"));
+        // Only the held chip is the workload's; its neighbour is idle.
+        let (held, idle) = notice(
+            &b,
+            Status::NoLibrary { pids: vec![7] },
+            vec![ChipSample::default(); 2],
+            vec![true, false],
+        );
+        assert!(held.unwrap().contains("pid 7"));
+        assert!(idle.unwrap().starts_with("idle"));
         let (err, _) = notice(
             &b,
             Status::Unavailable("connection refused".into()),
@@ -679,7 +857,10 @@ mod tests {
             vec![true, false],
         );
         assert_eq!(a, None);
-        assert_eq!(c.as_deref(), Some("not used by the running workload"));
+        assert!(
+            c.unwrap().starts_with("idle"),
+            "an unheld chip next to a live one is idle"
+        );
         let (_, c) = notice(
             &b,
             Status::Live,
@@ -687,9 +868,17 @@ mod tests {
             vec![true, true],
         );
         assert!(c.unwrap().contains("cannot be attributed"));
+        let none = vec![ChipSample::default(); 2];
+        let (stale, _) = notice(&b, Status::Stale, none, vec![true; 2]);
+        assert!(stale.unwrap().contains("stopped updating"));
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
     #[test]
     fn a_chip_in_use_by_an_invisible_process_is_not_idle() {
         let host = FakeHost::new("tpu-in-use");
@@ -698,7 +887,8 @@ mod tests {
         if std::env::var_os(LIBTPU_PATH_ENV).is_some() {
             return;
         }
-        let b = TpuBackend::with_root(host.root.clone()).unwrap();
+        let mut b = TpuBackend::with_root(host.root.clone()).unwrap();
+        b.wait_ready(Duration::from_secs(15));
         let notice = b.telemetry_notice(0).unwrap();
         assert!(notice.contains("not visible"), "{notice}");
     }
@@ -721,7 +911,7 @@ mod tests {
         host.symlink("proc/4242/fd/9", "/dev/vfio/3");
 
         let mut b = TpuBackend::with_root(host.root.clone()).unwrap();
-        b.refresh();
+        b.wait_ready(Duration::from_secs(15));
         assert_eq!(b.vendor(), Vendor::Google);
         assert_eq!(b.device_count(), 2);
         let devs = b.devices();
@@ -736,7 +926,12 @@ mod tests {
         assert_eq!(b.snapshot(5), None);
         assert_eq!(b.telemetry_notice(5), None);
         // Chip 1 is held by a process whose libtpu cannot be found: say so.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            target_pointer_width = "64",
+            target_endian = "little"
+        ))]
         if std::env::var_os(LIBTPU_PATH_ENV).is_none() {
             let notice = b.telemetry_notice(1).unwrap();
             assert!(
@@ -755,7 +950,12 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
     #[test]
     fn candidates_prefer_the_override_then_the_workload_library() {
         let host = FakeHost::new("tpu-candidates");

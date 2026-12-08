@@ -252,7 +252,7 @@ libtpu installed, still shows every chip and its generation:
 | HBM total | Runtime value when a workload reports it, else the generation's specification |
 | Duty cycle (reported as utilization), HBM used | libtpu monitoring SDK (`duty_cycle_pct`, `hbm_capacity_usage`, `hbm_capacity_total`) |
 | libtpu version (reported as driver version) | `libtpu-<version>.dist-info` beside the library, else its build stamp |
-| Processes | `/proc/<pid>/fd` links to the chip's `/dev/vfio/<group>` (v5e and later) or `/dev/accelN` (v2–v4) |
+| Processes | `/proc/<pid>/fd` links to the chip's `/dev/vfio/<group>` or `/dev/vfio/devices/vfioN` (v5e and later) or `/dev/accelN` (v2–v4) |
 
 Live metrics exist only while a workload runs: libtpu publishes them from
 inside the process that owns the chips. plow-smi never opens a TPU itself. It
@@ -265,9 +265,14 @@ are tried. The binary itself links only glibc; libtpu is never a link-time
 dependency. Temperature, power and clocks are not published for TPUs and stay
 `N/A`.
 
-When a workload uses a subset of chips (`TPU_VISIBLE_CHIPS`), its values are
-attributed to the chips it holds. With several workloads on one host, only
-values covering every chip are attributed. Values are never guessed onto a chip.
+Values are attributed to the chips the workload holds, as the PCI `enable`
+counts and `/proc` show them: a workload given a subset (`TPU_VISIBLE_CHIPS`)
+fills only its chips, whether its chips report one value each or one per
+TensorCore (v2, v3, v4, v5p), and the other chips stay idle. When several
+workloads hold different chips, whose runtime answered cannot be known, so
+those chips say so instead of showing values. Values are never guessed onto a
+chip. On v2–v4 (the `accel` driver) another user's workload is invisible
+without root; setting `TPU_LIBRARY_PATH` lets plow-smi read it anyway.
 
 Whenever live values are missing, `plow-smi top` and `ctl list` say why: no
 workload is using the chip (read without privileges from the PCI `enable`
@@ -275,7 +280,11 @@ count that `vfio-pci` keeps), the workload's process is not visible to this
 user, no usable `libtpu.so` was found, or the runtime metrics service did not
 answer. Loading libtpu does not change how plow-smi handles signals: libtpu's
 initialization ignores `SIGHUP` and installs its own handlers, and plow-smi
-restores its own afterwards, so closing the terminal still ends `top`.
+restores those it changed afterwards (handlers the exporter registered
+meanwhile are kept), so closing the terminal still ends `top` and the exporter
+still shuts down gracefully. Loading never delays `top` or the exporter: chips
+show "waiting for the first TPU sample" until it is done; `ctl list` waits up
+to 15 s for it. `ctl capabilities` lists TPUs as read-only devices.
 
 ```bash
 plow-smi                       # terminal monitor: TPU rows, duty cycle, HBM, status

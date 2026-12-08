@@ -67,6 +67,8 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Res
 
     // Initial tick to populate history
     app.tick();
+    // The overview lists processes too: fill it before the first frame.
+    app.collect_processes();
 
     loop {
         // A closed terminal (window closed, SSH dropped, multiplexer killed)

@@ -19,9 +19,12 @@
 //!   arrays it hands back are released with `free`. A metric has no destroy
 //!   entry; [`release_metric`] frees it only after checking its layout
 //!   against the values libtpu itself returned, and otherwise leaks it.
+//!
+//! The metric layout (libc++ strings and vectors) is that of the 64-bit
+//! little-endian builds Google ships, so this module only exists there.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,17 +236,28 @@ impl LibtpuSdk {
         };
         let read = self
             .call(api.get_metric_description, &mut desc)
-            .and_then(|_| self.call(api.get_metric_values, &mut vals));
+            .and_then(|_| self.call(api.get_metric_values, &mut vals))
+            .and_then(|_| {
+                if vals.values.is_null() && vals.num_values > 0 {
+                    Err(GpuError::DeviceQueryFailed(format!(
+                        "{name}: no value array"
+                    )))
+                } else {
+                    Ok(())
+                }
+            });
         let metric = read.map(|_| Metric {
-            // SAFETY: both point into the metric, which is still alive.
+            // SAFETY: both point into the metric, which is still alive; the
+            // value array was checked above and null entries read as empty.
             description: unsafe { text(desc.description, desc.description_size) },
-            values: (0..vals.num_values)
-                .map(|i| unsafe { cstr(*vals.values.add(i)) })
+            values: unsafe { value_ptrs(&vals) }
+                .iter()
+                .map(|&v| unsafe { cstr(v) })
                 .collect(),
         });
         // SAFETY: the metric came from get_metric, and the pointers recorded in
         // `desc` and `vals` were returned for it by libtpu.
-        unsafe { release_metric(get.metric, &desc, &vals) };
+        unsafe { release_metric(get.metric, &desc, &vals, metric.is_ok()) };
         metric
     }
 
@@ -344,10 +358,39 @@ impl SavedSignals {
 impl Drop for SavedSignals {
     fn drop(&mut self) {
         for (sig, old) in &self.0 {
-            // SAFETY: reinstalls a disposition the kernel returned for this signal.
-            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
+            // SAFETY: querying a valid signal's disposition into zeroed storage.
+            let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(*sig, std::ptr::null(), &mut now) } != 0 {
+                continue;
+            }
+            if set_by_libtpu(&now, old) {
+                // SAFETY: reinstalls a disposition the kernel returned for this signal.
+                unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
+            }
         }
     }
+}
+
+/// Whether a disposition changed since `old` was saved is libtpu's doing.
+/// Other threads may install handlers while the library loads (an async
+/// runtime registering its shutdown signals); those are kept. libtpu either
+/// ignores or defaults a signal, or installs a handler inside itself.
+fn set_by_libtpu(now: &libc::sigaction, old: &libc::sigaction) -> bool {
+    let handler = now.sa_sigaction;
+    if handler == old.sa_sigaction {
+        return false;
+    }
+    if handler == libc::SIG_IGN || handler == libc::SIG_DFL {
+        return true;
+    }
+    // SAFETY: dladdr only inspects the loader's tables for this address.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    let found = unsafe { libc::dladdr(handler as *const c_void, &mut info) } != 0;
+    found
+        && !info.dli_fname.is_null()
+        && unsafe { CStr::from_ptr(info.dli_fname) }
+            .to_str()
+            .is_ok_and(crate::tpu::is_libtpu)
 }
 
 /// libc++ `std::string` in the layout libtpu is built with: a long string
@@ -385,12 +428,29 @@ struct CxxMetric {
 
 static LAYOUT_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// The value pointers `get_metric_values` returned.
+///
+/// # Safety
+///
+/// `vals` holds what `get_metric_values` returned: null, or `num_values`
+/// pointers.
+unsafe fn value_ptrs(vals: &GetMetricValuesArgs) -> &[*const c_char] {
+    if vals.values.is_null() {
+        &[]
+    } else {
+        // SAFETY: per the caller.
+        unsafe { std::slice::from_raw_parts(vals.values, vals.num_values) }
+    }
+}
+
 /// Free a metric and the value array returned for it.
 ///
-/// The value array is always freed. The metric itself is freed only when its
-/// fields decode to exactly the description and values libtpu returned for
-/// it; a libtpu with a different layout would fail that check, so its
-/// metrics are leaked (with one warning) rather than freed wrongly.
+/// The value array is always freed. The metric itself is freed only when the
+/// read was `complete` and its fields decode to exactly the description and
+/// values libtpu returned for it; a libtpu with a different layout would fail
+/// that check, so its metrics are leaked (with one warning) rather than freed
+/// wrongly. An incomplete read (a transient error) proves nothing about the
+/// layout and leaks quietly.
 ///
 /// # Safety
 ///
@@ -400,27 +460,34 @@ unsafe fn release_metric(
     metric: *mut Opaque,
     desc: &GetMetricDescriptionArgs,
     vals: &GetMetricValuesArgs,
+    complete: bool,
 ) {
-    let values: &[*const c_char] = if vals.values.is_null() {
-        &[]
-    } else {
-        // SAFETY: libtpu returned `num_values` pointers.
-        unsafe { std::slice::from_raw_parts(vals.values, vals.num_values) }
-    };
+    // SAFETY: per the caller.
+    let values = unsafe { value_ptrs(vals) };
     // SAFETY: per the caller; a mismatch below means the read was harmless
     // (inside the metric allocation, which is at least this large) but the
     // layout is not the one described here.
     let m = unsafe { &*(metric as *const CxxMetric) };
-    let verified = !desc.description.is_null()
+    let verified = complete
+        && !desc.description.is_null()
         && m.description.view() == (desc.description, desc.description_size)
         && m.size == values.len()
         && m.capacity >= m.size
-        && (m.size == 0 || !m.data.is_null())
+        // An empty vector proves nothing about the words after the
+        // description unless they are exactly an empty vector's.
+        && if m.size == 0 {
+            m.data.is_null() && m.capacity == 0
+        } else {
+            !m.data.is_null()
+        }
         && values.iter().enumerate().all(|(i, &v)| {
+            if v.is_null() {
+                return false;
+            }
             // SAFETY: `i < size <= capacity` entries of `data` are initialized.
             let s = unsafe { &*m.data.add(i) };
             let (ptr, len) = s.view();
-            // SAFETY: `v` is a NUL-terminated string libtpu returned.
+            // SAFETY: `v` is a non-null NUL-terminated string libtpu returned.
             ptr == v && len == unsafe { CStr::from_ptr(v) }.to_bytes().len()
         });
     if verified {
@@ -439,10 +506,11 @@ unsafe fn release_metric(
             libc::free(m.data as *mut c_void);
             libc::free(metric as *mut c_void);
         }
-    } else if !LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
+    } else if complete && !LAYOUT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!("unrecognized libtpu metric layout; metric objects will not be freed");
     }
-    // SAFETY: the array was malloc'd by libtpu for this call and is ours to free.
+    // SAFETY: the array was malloc'd by libtpu for this call and is ours to
+    // free; free(NULL) is a no-op.
     unsafe { libc::free(vals.values as *mut c_void) };
 }
 
@@ -498,12 +566,17 @@ fn dist_info_version(path: &Path) -> Option<String> {
     })
 }
 
-/// Scan the library for `Built on <Mon DD YYYY>`. Runs once per load, off
-/// the caller's thread.
+/// Find `Built on <Mon DD YYYY>` in the library's `.rodata`, where libtpu
+/// keeps it near the start. Only that region is read (libtpu is several
+/// hundred MB); a file that is not ELF is scanned from its start.
 fn build_stamp(path: &Path) -> Option<String> {
     const NEEDLE: &[u8] = b"Built on ";
     const KEEP: usize = 32;
+    const MAX_SCAN: u64 = 16 << 20;
     let mut file = std::fs::File::open(path).ok()?;
+    let (start, len) = rodata(&mut file).unwrap_or((0, MAX_SCAN));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut file = file.take(len.min(MAX_SCAN));
     let mut buf = vec![0u8; 1 << 20];
     let mut carry = 0usize;
     loop {
@@ -532,6 +605,38 @@ fn build_stamp(path: &Path) -> Option<String> {
     }
 }
 
+/// `(offset, size)` of the `.rodata` section of a 64-bit little-endian ELF.
+fn rodata(file: &mut std::fs::File) -> Option<(u64, u64)> {
+    let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let header = read_at(0, 64)?;
+    // ELF magic, 64-bit, little-endian.
+    if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return None;
+    }
+    let (shoff, shentsize) = (u64_at(&header, 0x28), u16_at(&header, 0x3a));
+    let (shnum, shstrndx) = (u16_at(&header, 0x3c), u16_at(&header, 0x3e));
+    if shentsize < 64 || shnum == 0 || shstrndx >= shnum || shnum > 4096 {
+        return None;
+    }
+    let table = read_at(shoff, shentsize * shnum)?;
+    let section = |i: usize| &table[i * shentsize..i * shentsize + 64];
+    let strtab = section(shstrndx);
+    let (str_off, str_len) = (u64_at(strtab, 0x18), u64_at(strtab, 0x20));
+    let names = read_at(str_off, usize::try_from(str_len.min(1 << 20)).ok()?)?;
+    (0..shnum).map(section).find_map(|sh| {
+        let name_at = u32::from_le_bytes(sh[..4].try_into().unwrap()) as usize;
+        let name = names.get(name_at..)?.split(|&b| b == 0).next()?;
+        (name == b".rodata").then(|| (u64_at(sh, 0x18), u64_at(sh, 0x20)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +656,33 @@ mod tests {
             assert!(ignored(libc::SIGQUIT));
         }
         assert!(!ignored(libc::SIGQUIT));
+    }
+
+    extern "C" fn host_handler(_: libc::c_int) {}
+
+    #[test]
+    fn a_handler_installed_meanwhile_by_the_host_is_kept() {
+        let handler = |sig| {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe { libc::sigaction(sig, std::ptr::null(), &mut cur) };
+            cur.sa_sigaction
+        };
+        let before = handler(libc::SIGTRAP);
+        {
+            let _saved = SavedSignals::save();
+            // Another thread (say, an async runtime) installs its own handler.
+            unsafe {
+                libc::signal(
+                    libc::SIGTRAP,
+                    host_handler as *const () as libc::sighandler_t,
+                )
+            };
+        }
+        assert_eq!(
+            handler(libc::SIGTRAP),
+            host_handler as *const () as libc::sighandler_t
+        );
+        unsafe { libc::signal(libc::SIGTRAP, before) };
     }
 
     #[test]
