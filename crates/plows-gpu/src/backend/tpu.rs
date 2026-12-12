@@ -13,6 +13,18 @@
 //! process mapped, so the SDK matches the runtime it talks to whatever version
 //! or virtualenv the workload uses.
 
+// The sampler, and what only it uses, is built where libtpu can be loaded
+// (`start_sampler`'s target); elsewhere chips are listed without live values.
+#![cfg_attr(
+    not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        target_endian = "little"
+    )),
+    allow(dead_code, unused_imports)
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;

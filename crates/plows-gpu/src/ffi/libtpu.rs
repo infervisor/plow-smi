@@ -879,8 +879,12 @@ mod tests {
         std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
         std::fs::write(&lib, b"elf").unwrap();
         set(&lib, 0o644);
+        // A build sandbox (Nix's user namespace) leaves `/` to an unmapped
+        // owner, so nothing under it is trusted: there the ownership cases
+        // are skipped, and only the refusal of `/` itself is checked.
+        let root_trusted = trusted_meta(&std::fs::metadata("/").unwrap()).is_ok();
         let ancestors_ok = trusted_path(&lib);
-        if ancestors_ok.is_ok() {
+        if root_trusted {
             // A world-writable file or directory on the way is refused.
             set(&lib, 0o666);
             assert!(trusted_path(&lib)
@@ -910,14 +914,19 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("plows-owner-{}.so", std::process::id()));
         std::fs::write(&tmp, b"elf").unwrap();
         set(&tmp, 0o644);
-        assert_eq!(trusted_path(&tmp), Ok(()));
+        if root_trusted {
+            assert_eq!(trusted_path(&tmp), Ok(()));
+        }
         set(&tmp, 0o666);
         assert!(trusted_path(&tmp).is_err());
         assert!(LibtpuSdk::load(&tmp, true).is_err());
         std::fs::remove_file(&tmp).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!private_group(0, u32::MAX - 1));
-        ancestors_ok.unwrap();
+        match ancestors_ok {
+            Ok(()) => assert!(root_trusted),
+            Err(why) => assert!(!root_trusted && why.starts_with("/: "), "{why}"),
+        }
     }
 
     #[test]
