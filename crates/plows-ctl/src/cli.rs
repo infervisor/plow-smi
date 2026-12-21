@@ -23,7 +23,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-enum Commands {
+pub enum Commands {
     /// Apple Silicon telemetry (read-only)
     #[command(subcommand)]
     Apple(AppleCommands),
@@ -71,7 +71,7 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
-enum AppleCommands {
+pub enum AppleCommands {
     /// List Apple Silicon devices
     List {
         #[arg(long, default_value = "text")]
@@ -114,7 +114,7 @@ pub enum CpuCommands {
 }
 
 #[derive(Subcommand)]
-enum NvidiaCommands {
+pub enum NvidiaCommands {
     /// List all detected NVIDIA GPUs
     List {
         /// Output format
@@ -199,7 +199,7 @@ enum NvidiaCommands {
 }
 
 #[derive(Subcommand)]
-enum AmdCommands {
+pub enum AmdCommands {
     /// List all detected AMD GPUs
     List {
         /// Output format
@@ -257,7 +257,7 @@ enum AmdCommands {
 }
 
 #[derive(Subcommand)]
-enum IntelCommands {
+pub enum IntelCommands {
     /// List all detected Intel GPUs
     List {
         #[arg(long, default_value = "text")]
@@ -283,11 +283,16 @@ pub fn run() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    if wants_json(&cli.command) {
+    run_command(cli.command)
+}
+
+/// Execute a parsed control command.
+pub fn run_command(command: Commands) -> anyhow::Result<()> {
+    if wants_json(&command) {
         colored::control::set_override(false);
     }
 
-    match cli.command {
+    match command {
         Commands::List { format } => crate::list::list_all(&format),
         Commands::Apple(AppleCommands::List { format }) => crate::apple::list_gpus(&format),
         Commands::Apple(AppleCommands::Info { gpu, format }) => {

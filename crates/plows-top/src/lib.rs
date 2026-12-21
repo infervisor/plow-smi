@@ -65,8 +65,6 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> anyhow::Res
     let mut app = app::App::new()?;
     let mut last_tick = Instant::now();
 
-    // Initial tick to populate history
-    app.tick();
     // The overview lists processes too: fill it before the first frame.
     app.collect_processes();
 

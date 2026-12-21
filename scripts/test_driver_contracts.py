@@ -29,7 +29,7 @@ class NvmlControlTests(unittest.TestCase):
             'nvmlDeviceGetHandleByIndex_v2': 'int nvmlDeviceGetHandleByIndex_v2(unsigned i, void **h) { *h=(void*)1; return i ? 2 : 0; }',
             'nvmlDeviceGetPowerManagementLimit': 'int nvmlDeviceGetPowerManagementLimit(void *h, unsigned *v) { *v=100000; return 0; }',
             'nvmlDeviceGetPowerManagementDefaultLimit': 'int nvmlDeviceGetPowerManagementDefaultLimit(void *h, unsigned *v) { *v=100000; return 0; }',
-            'nvmlDeviceGetPowerManagementLimitConstraints': 'int nvmlDeviceGetPowerManagementLimitConstraints(void *h, unsigned *lo, unsigned *hi) { *lo=50000; *hi=300000; return 0; }',
+            'nvmlDeviceGetPowerManagementLimitConstraints': 'int nvmlDeviceGetPowerManagementLimitConstraints(void *h, unsigned *lo, unsigned *hi) { if (getenv("PLOW_MOCK_NO_CONSTRAINTS")) return 3; *lo=50000; *hi=300000; return 0; }',
             'nvmlDeviceSetPowerManagementLimit': 'int nvmlDeviceSetPowerManagementLimit(void *h, unsigned v) { FILE *f=fopen(getenv("PLOW_MOCK_WRITES"),"a"); if(f) { fprintf(f,"%u\\n",v); fclose(f); } return 0; }',
         }
         code = '#include <stdio.h>\n#include <stdlib.h>\n'
@@ -42,9 +42,9 @@ class NvmlControlTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_ctl(self, *args, request=None):
+    def run_ctl(self, *args, request=None, env=None):
         return subprocess.run([self.binary, *args], input=json.dumps(request) if request else None,
-                              capture_output=True, text=True, env=self.env, timeout=15)
+                              capture_output=True, text=True, env=env or self.env, timeout=15)
 
     def test_capabilities_and_dry_run_never_write(self):
         caps = self.run_ctl('capabilities', '--format', 'json')
@@ -60,6 +60,14 @@ class NvmlControlTests(unittest.TestCase):
 
     def test_invalid_limit_never_writes(self):
         result = self.run_ctl('nvidia', 'set-power-limit', '0', '--watts', '4294967295')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.marker.exists())
+
+    def test_unreadable_constraints_refuse_before_write(self):
+        result = self.run_ctl(
+            'nvidia', 'set-power-limit', '0', '--watts', '250',
+            env={**self.env, 'PLOW_MOCK_NO_CONSTRAINTS': '1'},
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.marker.exists())
 
@@ -118,6 +126,12 @@ class AmdgpuControlTests(unittest.TestCase):
 
     def test_missing_device_fails_without_writing(self):
         self.assertNotEqual(self.run_ctl('set-power-limit', '1', '--watts', '250').returncode, 0)
+        self.assertEqual(self.cap(), '300000000')
+
+    def test_unreadable_range_refuses_before_write(self):
+        (self.hwmon / 'power1_cap_max').unlink()
+        result = self.run_ctl('set-power-limit', '0', '--watts', '250')
+        self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.cap(), '300000000')
 
 

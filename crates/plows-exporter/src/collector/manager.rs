@@ -1,7 +1,5 @@
 //! Collector manager — orchestrates all enabled collectors.
 
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use tracing::{error, info};
 
 use crate::collector::{Collector, GpuSnapshot};
@@ -10,8 +8,6 @@ use crate::error::Result;
 /// Manages multiple collectors and aggregates their results.
 pub struct CollectorManager {
     collectors: Vec<Box<dyn Collector>>,
-    /// Cached latest snapshots for prometheus scraping.
-    latest_snapshots: Arc<RwLock<Vec<GpuSnapshot>>>,
 }
 
 impl CollectorManager {
@@ -19,7 +15,6 @@ impl CollectorManager {
     pub fn new() -> Self {
         Self {
             collectors: Vec::new(),
-            latest_snapshots: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -63,28 +58,6 @@ impl CollectorManager {
         }
 
         all_snapshots
-    }
-
-    /// Run collection loop, updating cached snapshots at the given interval.
-    pub async fn run_collection_loop(self: Arc<Self>, interval: std::time::Duration) {
-        info!(
-            interval_secs = interval.as_secs(),
-            "Starting metrics collection loop"
-        );
-
-        loop {
-            let snapshots = self.collect_all().await;
-            {
-                let mut cache = self.latest_snapshots.write().await;
-                *cache = snapshots;
-            }
-            tokio::time::sleep(interval).await;
-        }
-    }
-
-    /// Get a read handle to the latest cached snapshots.
-    pub fn latest_snapshots(&self) -> Arc<RwLock<Vec<GpuSnapshot>>> {
-        Arc::clone(&self.latest_snapshots)
     }
 
     /// Get the number of registered collectors.

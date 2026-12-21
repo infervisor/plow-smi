@@ -1,7 +1,7 @@
 //! Application state management — rich state for htop-like display.
 
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -292,7 +292,7 @@ impl App {
 
     /// Collect processes (GPU + top system processes).
     pub fn collect_processes(&mut self) {
-        let mut entries = Vec::new();
+        let mut entries: Vec<ProcessEntry> = Vec::new();
 
         // GPU processes
         let gpu_procs = self.gpu_collector.collect_processes();
@@ -310,11 +310,10 @@ impl App {
 
         // One row per process: a workload spread over eight chips lists
         // them together (`0-7`) instead of filling eight rows.
+        let mut entry_by_pid: HashMap<u32, usize> = HashMap::new();
         for gp in &gpu_procs {
-            if let Some(e) = entries
-                .iter_mut()
-                .find(|e: &&mut ProcessEntry| e.pid == gp.pid)
-            {
+            if let Some(&idx) = entry_by_pid.get(&gp.pid) {
+                let e = &mut entries[idx];
                 e.devices.push(gp.gpu_index);
                 e.gpu_mem_bytes += gp.gpu_memory_bytes;
                 if e.proc_type != gp.process_type {
@@ -332,6 +331,7 @@ impl App {
                 (format!("pid:{}", gp.pid), 0.0, 0)
             };
 
+            entry_by_pid.insert(gp.pid, entries.len());
             entries.push(ProcessEntry {
                 pid: gp.pid,
                 name,

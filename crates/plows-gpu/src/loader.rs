@@ -161,16 +161,6 @@ impl GpuManager {
         out
     }
 
-    /// First available NVIDIA driver version, if any NVIDIA backend loaded.
-    pub fn driver_version(&self) -> Option<String> {
-        self.backends.iter().find_map(|b| b.driver_version())
-    }
-
-    /// First available CUDA version string.
-    pub fn cuda_version(&self) -> Option<String> {
-        self.backends.iter().find_map(|b| b.cuda_version())
-    }
-
     /// True when at least one backend loaded.
     pub fn has_gpu(&self) -> bool {
         !self.backends.is_empty()

@@ -18,8 +18,9 @@ fn live_apple_snapshot_and_shutdown() {
     assert_eq!(backend.device_count(), 1);
     assert!(backend.devices()[0].pci_bus_id.is_empty());
     assert!(backend.snapshot(1).is_none());
-    std::thread::sleep(Duration::from_millis(1200));
-    backend.refresh();
+    let ready = Instant::now();
+    backend.wait_ready(Duration::from_secs(15));
+    assert!(ready.elapsed() < Duration::from_secs(5));
     let snapshot = backend.snapshot(0).unwrap();
     assert!(
         snapshot.utilization.is_some(),

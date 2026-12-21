@@ -21,6 +21,7 @@ struct Worker {
     latest: std::sync::Arc<std::sync::Mutex<PublishedSample>>,
     stop: std::sync::mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
+    first: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl AppleBackend {
@@ -33,6 +34,7 @@ impl AppleBackend {
             let latest = Arc::new(Mutex::new(None));
             let shared = Arc::clone(&latest);
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let (first_tx, first_rx) = mpsc::sync_channel(1);
             let (stop, stopping) = mpsc::channel();
             let thread = std::thread::Builder::new()
                 .name("plows-apple-sampler".into())
@@ -45,12 +47,18 @@ impl AppleBackend {
                         }
                     };
                     let _ = ready_tx.send(Ok(sampler.identity().clone()));
+                    let mut primed = false;
                     loop {
                         let started = Instant::now();
                         let metrics = sampler.sample();
                         if let Ok(mut slot) = shared.lock() {
                             *slot = Some((Instant::now(), Arc::new(metrics)));
                         }
+                        // The first sample only seeds deltas; measured values need a window.
+                        if primed {
+                            let _ = first_tx.try_send(());
+                        }
+                        primed = true;
                         // Interruptible wait; shutdown never waits for a full sampling interval.
                         let remaining = Duration::from_secs(1).saturating_sub(started.elapsed());
                         if !matches!(
@@ -66,6 +74,7 @@ impl AppleBackend {
                 latest,
                 stop,
                 thread: Some(thread),
+                first: Some(Mutex::new(first_rx)),
             };
             let identity = ready_rx
                 .recv()
@@ -117,6 +126,17 @@ impl GpuBackend for AppleBackend {
                 self.metrics = std::sync::Arc::new(DeviceMetrics::default());
             }
         }
+    }
+    fn wait_ready(&mut self, timeout: std::time::Duration) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(first) = self.worker.first.take() {
+            if let Ok(first) = first.into_inner() {
+                let _ = first.recv_timeout(timeout);
+            }
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = timeout;
+        self.refresh();
     }
     fn utilization(&self, id: usize) -> Option<f32> {
         (id == 0).then_some(self.metrics.utilization).flatten()

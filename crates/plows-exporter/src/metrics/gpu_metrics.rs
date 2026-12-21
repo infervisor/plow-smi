@@ -4,6 +4,7 @@ use once_cell::sync::Lazy;
 use prometheus::{GaugeVec, IntGaugeVec, Opts};
 
 use super::registry::REGISTRY;
+use super::soc_metrics::{self, SocChildren};
 use std::sync::Mutex;
 
 /// Labels applied to all GPU metrics.
@@ -96,12 +97,36 @@ impl GpuMetrics {
 
 /// Global GPU metrics instance.
 pub static GPU_METRICS: Lazy<GpuMetrics> = Lazy::new(GpuMetrics::new);
-static PREVIOUS_LABELS: Mutex<Vec<[String; 5]>> = Mutex::new(Vec::new());
+
+/// Identity labels of a device seen in the previous collection.
+struct DeviceKey {
+    index: u32,
+    vendor: &'static str,
+    hostname: String,
+    brand: String,
+    uuid: String,
+}
+
+impl DeviceKey {
+    fn matches(&self, snap: &crate::collector::GpuSnapshot) -> bool {
+        self.index == snap.index
+            && self.vendor == snap.vendor
+            && self.hostname == snap.hostname
+            && self.brand == snap.brand
+            && self.uuid == snap.uuid
+    }
+}
+
+struct PreviousDevice {
+    key: DeviceKey,
+    soc: Option<SocChildren>,
+}
+
+static PREVIOUS: Mutex<Vec<PreviousDevice>> = Mutex::new(Vec::new());
 
 /// Update all GPU Prometheus gauges from a collection of snapshots.
 pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
-    super::soc_metrics::update_soc_metrics(snapshots);
-    let mut previous = PREVIOUS_LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
     let integer_gauges = [
         &GPU_METRICS.gpu_utilization_percent,
         &GPU_METRICS.memory_utilization_percent,
@@ -115,49 +140,55 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     ];
     // Preserve registered children on normal updates; only remove missing devices/values.
     for old in previous.iter() {
-        if !snapshots.iter().any(|s| {
-            s.index.to_string() == old[0]
-                && s.vendor == old[1]
-                && s.hostname == old[2]
-                && s.brand == old[3]
-                && s.uuid == old[4]
-        }) {
-            let labels: [&str; 5] = std::array::from_fn(|i| old[i].as_str());
+        let current = snapshots.iter().find(|s| old.key.matches(s));
+        if current.is_some() && old.soc.is_none() {
+            continue;
+        }
+        let index = old.key.index.to_string();
+        let labels = [
+            index.as_str(),
+            old.key.vendor,
+            &old.key.hostname,
+            &old.key.brand,
+            &old.key.uuid,
+        ];
+        if current.is_none() {
             for gauge in &integer_gauges {
                 let _ = gauge.remove_label_values(&labels);
             }
             let _ = GPU_METRICS.power_usage_watts.remove_label_values(&labels);
             let _ = GPU_METRICS.power_limit_watts.remove_label_values(&labels);
         }
+        if let Some(soc) = &old.soc {
+            match current.and_then(|s| s.soc.as_ref()) {
+                Some(new) => soc_metrics::prune_soc(&labels, soc, new),
+                None => soc_metrics::remove_soc(&labels, soc),
+            }
+        }
     }
     previous.clear();
     // One series per device, for its current state only: rebuilt each time.
     GPU_METRICS.telemetry_state.reset();
     for snap in snapshots {
-        if let Some(state) = snap.state {
-            let index = snap.index.to_string();
-            GPU_METRICS
-                .telemetry_state
-                .with_label_values(&[
-                    &*index,
-                    snap.vendor,
-                    &snap.hostname,
-                    &snap.brand,
-                    &snap.uuid,
-                    state,
-                ])
-                .set(1);
-        }
-    }
-    for snap in snapshots {
         let index = snap.index.to_string();
         let labels = [
-            &*index,
+            index.as_str(),
             snap.vendor,
             &snap.hostname,
             &snap.brand,
             &snap.uuid,
         ];
+        if let Some(state) = snap.state {
+            GPU_METRICS
+                .telemetry_state
+                .with_label_values(&[labels[0], labels[1], labels[2], labels[3], labels[4], state])
+                .set(1);
+        }
+        if snap.vendor == "apple" {
+            if let Some(soc) = &snap.soc {
+                soc_metrics::update_soc(&labels, soc);
+            }
+        }
         let values = [
             snap.gpu_utilization_percent,
             snap.memory_utilization_percent,
@@ -186,12 +217,18 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
                 let _ = gauge.remove_label_values(&labels);
             }
         }
-        previous.push([
-            index,
-            snap.vendor.into(),
-            snap.hostname.clone(),
-            snap.brand.clone(),
-            snap.uuid.clone(),
-        ]);
+        previous.push(PreviousDevice {
+            key: DeviceKey {
+                index: snap.index,
+                vendor: snap.vendor,
+                hostname: snap.hostname.clone(),
+                brand: snap.brand.clone(),
+                uuid: snap.uuid.clone(),
+            },
+            soc: (snap.vendor == "apple")
+                .then_some(snap.soc.as_ref())
+                .flatten()
+                .map(SocChildren::of),
+        });
     }
 }
