@@ -684,7 +684,7 @@ unsafe fn text(ptr: *const c_char, len: usize) -> String {
     if ptr.is_null() {
         return String::new();
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
     String::from_utf8_lossy(bytes).into_owned()
 }
 

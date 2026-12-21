@@ -176,7 +176,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
 // ─── Header Bar ─────────────────────────────────────────────────────────────
 
 fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let now = chrono::Local::now().format("%H:%M:%S").to_string();
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let clock = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
     let sys = &app.system;
     // Fields in display order, with a priority: when the line is too narrow
     // the least important are dropped first (lower number = kept longer).
@@ -240,7 +241,7 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
             vec![Span::styled(versions, Style::default().fg(DARK_GRAY))],
         ));
     }
-    fields.push((0, vec![Span::styled(now, Style::default().fg(CYAN))]));
+    fields.push((0, vec![Span::styled(clock, Style::default().fg(CYAN))]));
 
     let brand = [
         Span::styled(" Plow", Style::default().fg(CYAN).bold()),
