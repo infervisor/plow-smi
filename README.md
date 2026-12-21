@@ -79,9 +79,9 @@ A NixOS module for running the exporter as a systemd service is available at
 registry at `https://pdist.infervisor.ai/v1/plow-smi/` provide archives
 for Linux and macOS, each on **x86_64** and **aarch64 (ARM64)**. Every archive
 contains all four CLI binaries. Linux AMD, NVIDIA and Intel support share the
-same build; no vendor SDK or GPU is needed to build it. macOS ARM64 additionally
-supports Apple Silicon; macOS x86_64 provides system monitoring, not Apple GPU
-telemetry. GPU support still depends on drivers being available for your platform.
+same build; no vendor SDK or GPU is needed to build it. macOS ARM64 supports
+Apple Silicon; macOS x86_64 reads AMD and Intel GPUs from the macOS GPU driver.
+GPU support still depends on drivers being available for your platform.
 
 ```bash
 # Download the archive for your platform and SHA256SUMS from the same release.
@@ -106,9 +106,28 @@ remain compatible with the bundled glibc. Linux kernel compatibility follows
 the glibc baseline pinned in `flake.lock`; real GPU hardware is not exercised by CI.
 
 macOS binaries link only Apple system libraries/frameworks and are ad-hoc signed
-(not notarized). They require no bundled third-party dylibs; OS compatibility
+(not notarized; no Developer ID). They require no bundled third-party dylibs; OS compatibility
 follows the SDK/deployment target of the pinned Nix toolchain. Apple private
 telemetry APIs retain the compatibility caveats documented below.
+
+Gatekeeper quarantines archives downloaded with a browser. The binaries are
+not notarized, so clear the quarantine attribute once after verifying the checksum:
+
+```bash
+xattr -dr com.apple.quarantine plow-smi-*-darwin   # archives fetched by curl are not quarantined
+```
+
+Run the exporter as a launchd daemon with the plist shipped in `launchd/`:
+
+```bash
+sudo cp plow-smi-*-darwin/bin/plows-exporter /usr/local/bin/
+sudo cp plow-smi-*-darwin/launchd/com.infervisor.plow-smi-exporter.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.infervisor.plow-smi-exporter.plist
+curl -s http://127.0.0.1:9835/metrics | head
+```
+
+It listens on 127.0.0.1:9835 with every collector on; edit `ProgramArguments`
+to change that. Logs go to `/var/log/plow-smi-exporter.log`.
 
 ### Building and publishing
 
@@ -163,6 +182,7 @@ AWS CLI, jq, or GNU text utilities.
 | AMD `amdgpu` kernel driver (no ROCm) | — | Optional (auto) |
 | Intel Level Zero + `libze_loader.so` | — | Optional (auto) |
 | Apple Silicon (macOS, ARM64) | — | Built in (macOS system frameworks) |
+| AMD / Intel GPUs on Intel Macs (macOS, x86_64) | — | Built in (macOS GPU driver via IOKit) |
 | Google Cloud TPU: chips from PCI sysfs; live metrics from a workload's `libtpu.so` | — | Optional (auto) |
 
 Missing vendors are logged and skipped — never crash the process.
@@ -172,15 +192,41 @@ Missing vendors are logged and skipped — never crash the process.
 Native ARM64 macOS support (`aarch64-apple-darwin`) reports the SoC as one
 integrated GPU (`apple-soc-0`). **No sudo required.**
 
-- **Reported:** CPU and GPU activity, clocks, power (CPU/GPU/ANE), temperatures,
-  unified memory, per-cluster CPU tiers, and Neural Engine power.
+- **Reported:** GPU utilization from the macOS GPU driver (with renderer, tiler
+  and IOReport active residency alongside), GPU memory the driver has in use,
+  GPU core count, GPU recoveries, per-process GPU time (`top` Processes tab),
+  clocks, power (CPU/GPU/ANE), temperatures, fans, unified memory,
+  per-cluster CPU tiers, and Neural Engine power.
 - **Not reported:** ANE utilization, frequency and temperature (unavailable from
   the OS). Shared RAM is exposed as `apple_unified_memory_*`, never as dedicated
   VRAM. Unsupported counters are `null` in JSON, `N/A` in the TUI and absent from
   Prometheus.
-- **Read-only:** no power limits, clock limits or persistence; `plows-ctl apply`
-  rejects power control on Apple.
-- **Intel Macs** get system monitoring but no Apple GPU backend.
+- **Control:** macOS has no GPU power or clock limits, so GPUs are read-only and
+  `plows-ctl apply` refuses GPU settings. The control macOS does have is the
+  system power mode (automatic / low / high), set through `pmset` (needs root).
+  Profiles map to it: `power-saving` → low, `balanced` → automatic,
+  `performance` → high where the Mac offers it, else automatic.
+- **Intel Macs** report their AMD and Intel GPUs from the macOS GPU driver:
+  utilization, dedicated VRAM (AMD), temperature, fan, power and clocks where the
+  driver publishes them, plus per-process GPU time. Read-only, like Apple Silicon.
+
+### macOS feature matrix
+
+| Feature | Linux | macOS Apple Silicon | macOS Intel |
+|---|---|---|---|
+| GPU utilization, memory, temperature, power, clocks | ✓ | ✓ (shared memory under `gpu_shared_memory_*`) | ✓ where the driver reports it |
+| Per-process GPU usage | ✓ | ✓ (GPU time share; no per-process memory) | ✓ (GPU time share) |
+| Fans | ✓ (GPU) | ✓ (SMC, RPM) | ✓ (driver %, SMC RPM) |
+| CPU / RAM / disk / network / WireGuard / probes | ✓ | ✓ (`wg` needs root) | ✓ |
+| GPU power limits / clocks | NVIDIA, AMD | — | — |
+| CPU control | cpufreq | system power mode | system power mode |
+| Service | systemd, NixOS module | launchd plist, nix-darwin module | launchd plist, nix-darwin module |
+
+```bash
+plows-ctl macos power-mode                         # current mode and what this Mac offers
+sudo plows-ctl macos set-power-mode low            # or: plow-smi ctl macos-set-power-mode low
+printf '%s\n' '{"profile":"power-saving"}' | sudo plows-ctl apply
+```
 
 ```bash
 plow-smi top                                       # TUI: CPU/GPU/ANE + shared RAM
@@ -194,7 +240,11 @@ One-shot commands wait about 1.1 seconds to collect a complete energy sample.
 
 Prometheus metrics reuse the `gpu_*` names for GPU values and add `apple_cpu_*`,
 `apple_npu_*`, `apple_cpu_cluster_*{cluster=...}`,
-`apple_temperature_celsius{sensor=...}` and `apple_unified_memory_{used,total}_bytes`.
+`apple_temperature_celsius{sensor=...}`, `apple_fan_rpm{fan=...}`, `apple_fan_max_rpm{fan=...}`
+and `apple_unified_memory_{used,total}_bytes`. Driver statistics on every Mac GPU:
+`gpu_renderer_utilization_percent`, `gpu_tiler_utilization_percent`,
+`gpu_shared_memory_{in_use,allocated}_bytes`, `gpu_recovery_count`, `gpu_core_count`
+and `gpu_active_residency_percent` (IOReport, Apple Silicon).
 `apple_compute_power_watts` is CPU+GPU+ANE, not whole-system power.
 
 Hardware validated on M4 Pro / macOS 26.5.1; other M-series Macs are intended but
@@ -338,6 +388,26 @@ Run `sudo nixos-rebuild switch` and reboot. NixOS exposes the driver's userspace
 libraries under `/run/opengl-driver/lib`, which is outside the default loader
 path; plow-smi searches it automatically, so `LD_LIBRARY_PATH` is not needed.
 
+### nix-darwin
+
+```nix
+{
+  inputs.plow-smi.url = "github:infervisor/plow-smi";
+  outputs = { nix-darwin, plow-smi, ... }: {
+    darwinConfigurations.my-mac = nix-darwin.lib.darwinSystem {
+      modules = [
+        plow-smi.darwinModules.default
+        { services.plow-smi-exporter = { enable = true; wireguard = true; }; }
+      ];
+    };
+  };
+}
+```
+
+The module runs `plows-exporter` as the launchd daemon
+`com.infervisor.plow-smi-exporter`, with the same collector options as the NixOS
+module. It binds 127.0.0.1 by default; set `user` to run it unprivileged.
+
 ### Network and WireGuard
 
 The exporter also reports interface counters (bytes, packets, errors, drops,
@@ -371,14 +441,14 @@ traffic. The series, labels and example queries are in
 
 ## Features
 
-- Multi-vendor metrics: NVIDIA, AMD, Intel and Apple Silicon (util, memory, temp, power, clocks, fan)
+- Multi-vendor metrics: NVIDIA, AMD, Intel and Apple Silicon (util, memory, temp, power, clocks, fan), on Linux and macOS
 - Google Cloud TPU: every chip and its generation from PCI; duty cycle and HBM via runtime-loaded libtpu
 - Apple Silicon SoC telemetry: CPU/GPU/ANE power, per-cluster CPU tiers, sensors, unified memory (no sudo)
 - Runtime backend discovery (multiple vendors active at once)
 - Prometheus metrics with per-device labels
 - Network interface counters, WireGuard peer health and ICMP loss/RTT probes
 - TUI with GPU + system + process view
-- Power limits / clocks / perf levels (NVIDIA + AMD; needs privileges). Apple Silicon is read-only
+- Power limits / clocks / perf levels (NVIDIA + AMD on Linux; needs privileges). On macOS the system power mode is the control; GPUs are read-only
 - Structured logging via `tracing`
 
 ## Contributing
@@ -417,7 +487,10 @@ support is part of every build (the `tpu` cargo feature remains as an alias of
 
 `plow-smi ctl` now also exposes `capabilities`, `apply`, and `cpu`, matching
 `plows-ctl`. Control JSON **contract version 2** makes capabilities and dry runs
-read-only. `power_limit_settable` means a setter and usable limit queries are
+read-only. **Contract version 3** adds the optional `system` object (macOS power
+mode: mechanism, current mode, modes offered, settable) and `settings.system.power_mode`
+in profiles and `apply`; consumers ignoring unknown fields need no change.
+`power_limit_settable` means a setter and usable limit queries are
 available; write permission is checked only during an actual apply. Consumers
 requiring version 1 must explicitly handle this changed meaning. Missing list
 telemetry is `null` in JSON and `N/A` in text. System collector construction is
@@ -432,7 +505,8 @@ cargo audit --deny warnings
 # Read-only live telemetry, exporter measurements and TUI/terminal checks:
 python3 scripts/validate-hardware.py --bin-dir target/release --vendor apple
 python3 scripts/validate-hardware.py --bin-dir target/release --vendor nvidia
-# Linux only: verifies dry-run and failure contracts using a fake NVML driver.
+python3 scripts/validate-hardware.py --bin-dir target/release --vendor amd     # Intel Mac with AMD GPU
+# Dry-run and failure contracts: fake NVML and amdgpu (Linux), fake pmset (any Unix).
 PLOW_TEST_BIN_DIR=target/release python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 

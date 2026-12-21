@@ -40,8 +40,12 @@ pub struct ProcessEntry {
     /// Devices (GPU or TPU indices) the process uses, ascending; empty for
     /// CPU-only processes.
     pub devices: Vec<u32>,
-    /// GPU memory used (0 if not a GPU process).
-    pub gpu_mem_bytes: u64,
+    /// GPU memory used; `None` for CPU-only processes and where the driver
+    /// does not attribute memory per process (macOS, TPU).
+    pub gpu_mem_bytes: Option<u64>,
+    /// Share of device time since the last sample, where the driver reports
+    /// GPU time per process (macOS).
+    pub gpu_util: Option<f32>,
     /// Process type: "CPU", "C" (compute), "G" (graphics), "C+G".
     pub proc_type: String,
 }
@@ -316,7 +320,14 @@ impl App {
                 .find(|e: &&mut ProcessEntry| e.pid == gp.pid)
             {
                 e.devices.push(gp.gpu_index);
-                e.gpu_mem_bytes += gp.gpu_memory_bytes;
+                e.gpu_mem_bytes = match (e.gpu_mem_bytes, gp.gpu_memory_bytes) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+                e.gpu_util = match (e.gpu_util, gp.gpu_utilization) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
                 if e.proc_type != gp.process_type {
                     e.proc_type = "C+G".into();
                 }
@@ -339,6 +350,7 @@ impl App {
                 mem_bytes: mem,
                 devices: vec![gp.gpu_index],
                 gpu_mem_bytes: gp.gpu_memory_bytes,
+                gpu_util: gp.gpu_utilization,
                 proc_type: gp.process_type.clone(),
             });
         }
@@ -367,17 +379,23 @@ impl App {
             cpu_percent: proc.cpu_usage(),
             mem_bytes: proc.memory(),
             devices: Vec::new(),
-            gpu_mem_bytes: 0,
+            gpu_mem_bytes: None,
+            gpu_util: None,
             proc_type: "CPU".into(),
         }));
 
-        // Sort final list: GPU processes at top (sorted by GPU mem), then CPU (sorted by CPU%)
+        // Sort final list: GPU processes at top (by GPU memory, then GPU share),
+        // then CPU processes (by CPU%).
         entries.sort_by(|a, b| {
             // GPU processes first
             match (!a.devices.is_empty(), !b.devices.is_empty()) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
-                (true, true) => b.gpu_mem_bytes.cmp(&a.gpu_mem_bytes),
+                (true, true) => b.gpu_mem_bytes.cmp(&a.gpu_mem_bytes).then_with(|| {
+                    b.gpu_util
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.gpu_util.unwrap_or(0.0))
+                }),
                 (false, false) => b
                     .cpu_percent
                     .partial_cmp(&a.cpu_percent)

@@ -174,12 +174,13 @@ impl GpuBackend for NvidiaBackend {
                     .find(|p| p.pid == pid && p.gpu_index == idx as u32)
                 {
                     existing.process_type = "C+G".into();
-                    existing.gpu_memory_bytes = existing.gpu_memory_bytes.max(mem);
+                    existing.gpu_memory_bytes = existing.gpu_memory_bytes.max(Some(mem));
                 } else {
                     processes.push(GpuProcessInfo {
                         pid,
                         gpu_index: idx as u32,
-                        gpu_memory_bytes: mem,
+                        gpu_memory_bytes: Some(mem),
+                        gpu_utilization: None,
                         process_type: kind.to_string(),
                     });
                 }

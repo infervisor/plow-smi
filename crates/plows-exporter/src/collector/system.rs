@@ -102,8 +102,18 @@ fn count_pid_dirs(root: &std::path::Path) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
+/// Process count from the kernel in one call (`proc_listallpids` with no
+/// buffer returns the count), instead of a full sysinfo process scan.
+#[cfg(target_os = "macos")]
+fn macos_process_count() -> Option<usize> {
+    // SAFETY: a null buffer of size 0 asks only for the number of pids.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    usize::try_from(n).ok().filter(|n| *n > 0)
+}
+
 /// Number of processes on the host.
 ///
+/// On macOS this asks the kernel for the count (`proc_listallpids`).
 /// On Linux this counts the numeric entries of `/proc` (one `getdents` pass)
 /// instead of letting `sysinfo` open and parse `stat` and `status` for every
 /// process, which costs thousands of syscalls per refresh on a busy host.
@@ -113,6 +123,10 @@ fn count_pid_dirs(root: &std::path::Path) -> Option<usize> {
 fn count_processes(sys: &mut System) -> usize {
     #[cfg(target_os = "linux")]
     if let Some(count) = count_pid_dirs(std::path::Path::new("/proc")) {
+        return count;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(count) = macos_process_count() {
         return count;
     }
     sys.refresh_processes_specifics(
@@ -330,6 +344,15 @@ mod tests {
         }
         assert_eq!(count_pid_dirs(&root), Some(2));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_count_comes_from_the_kernel_without_a_sysinfo_scan() {
+        let mut sys = System::new().unwrap();
+        assert!(macos_process_count().is_some());
+        assert!(count_processes(&mut sys) >= 1);
+        assert!(sys.processes().is_empty());
     }
 
     #[cfg(target_os = "linux")]

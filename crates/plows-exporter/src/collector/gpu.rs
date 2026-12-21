@@ -223,6 +223,7 @@ impl Collector for GpuCollector {
                 snap.temperature_celsius = m.temperature.map(|t| t as i64);
                 snap.fan_speed = m.fan_speed.map(|f| f as u32);
                 snap.soc = m.soc;
+                snap.driver = m.driver;
                 snap.notice = backend.telemetry_notice(id);
                 snap.state = backend.telemetry_state(id);
 

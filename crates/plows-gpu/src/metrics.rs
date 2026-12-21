@@ -36,6 +36,49 @@ pub struct TemperatureSensor {
     pub celsius: f32,
 }
 
+/// A cooling fan as the system management controller reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanReading {
+    /// Stable fan label (`fan0`, `fan1`...).
+    pub name: String,
+    /// Current speed in revolutions per minute.
+    pub rpm: f32,
+    /// Lowest speed the controller runs the fan at, when reported.
+    pub min_rpm: Option<f32>,
+    /// Highest speed the fan is rated for, when reported.
+    pub max_rpm: Option<f32>,
+}
+
+impl FanReading {
+    /// Current speed as a percentage of the rated maximum (0–100).
+    pub fn percent(&self) -> Option<f32> {
+        let max = self.max_rpm.filter(|m| *m > 0.0)?;
+        Some((self.rpm / max * 100.0).clamp(0.0, 100.0))
+    }
+}
+
+/// Extra GPU counters that a driver publishes itself (macOS `IOAccelerator`
+/// performance statistics). Each is absent when the driver does not report it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuDriverMetrics {
+    /// Renderer (fragment/compute) engine utilization in percent.
+    pub renderer_utilization: Option<f32>,
+    /// Tiler (vertex) engine utilization in percent.
+    pub tiler_utilization: Option<f32>,
+    /// System (shared, unified) memory the GPU driver has in use, in bytes.
+    /// Never dedicated memory: shared GPUs report this instead of VRAM.
+    pub shared_memory_in_use_bytes: Option<u64>,
+    /// System memory the GPU driver has allocated, in bytes.
+    pub shared_memory_allocated_bytes: Option<u64>,
+    /// GPU recoveries (driver-initiated resets) since boot.
+    pub recoveries: Option<u64>,
+    /// GPU cores, when the driver reports them.
+    pub core_count: Option<u32>,
+    /// Active residency from power-state counters (Apple IOReport), in percent.
+    /// Kept beside `utilization`, which follows the driver's own figure.
+    pub active_residency: Option<f32>,
+}
+
 /// Shared-memory SoC telemetry, separate from dedicated GPU memory accounting.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SocMetrics {
@@ -55,6 +98,8 @@ pub struct SocMetrics {
     pub system_power_watts: Option<f32>,
     /// Named temperature sensors.
     pub temperatures: Vec<TemperatureSensor>,
+    /// System fans (none on fanless Macs).
+    pub fans: Vec<FanReading>,
 }
 
 /// Aggregated live metrics for a single device at a point in time.
@@ -86,6 +131,8 @@ pub struct DeviceMetrics {
     pub clock_memory: Option<u32>,
     /// Optional CPU/NPU/shared-memory metrics for integrated SoCs.
     pub soc: Option<SocMetrics>,
+    /// Extra counters the GPU driver publishes itself (macOS).
+    pub driver: Option<GpuDriverMetrics>,
 }
 
 /// Vendor-agnostic GPU telemetry backend.
@@ -158,7 +205,7 @@ pub trait GpuBackend: Send + Sync {
         None
     }
 
-    /// Processes currently using devices on this backend (NVML, amdgpu).
+    /// Processes currently using devices on this backend (NVML, amdgpu, macOS).
     fn collect_processes(&self) -> Vec<GpuProcessInfo> {
         Vec::new()
     }
@@ -190,6 +237,11 @@ pub trait GpuBackend: Send + Sync {
         None
     }
 
+    /// Counters the GPU driver publishes beyond the common getters (macOS).
+    fn driver_metrics(&self, _id: usize) -> Option<GpuDriverMetrics> {
+        None
+    }
+
     /// Collect all metric getters into one snapshot.
     fn snapshot(&self, id: usize) -> Option<DeviceMetrics> {
         if id >= self.device_count() {
@@ -208,6 +260,7 @@ pub trait GpuBackend: Send + Sync {
             clock_graphics: self.clock_graphics(id),
             clock_memory: self.clock_memory(id),
             soc: self.soc_metrics(id),
+            driver: self.driver_metrics(id),
         })
     }
 }

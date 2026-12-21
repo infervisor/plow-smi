@@ -73,7 +73,16 @@ pub enum CtlCommands {
         #[arg(long, default_value = "text")]
         format: OutputFormat,
     },
-    /// List every GPU (NVIDIA + AMD + Intel)
+    /// Show the macOS system power mode
+    #[command(name = "macos-power-mode")]
+    MacosPowerMode {
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Set the macOS system power mode: automatic, low or high (needs root)
+    #[command(name = "macos-set-power-mode")]
+    MacosSetPowerMode { mode: String },
+    /// List every GPU (all vendors, including Apple and Intel Macs)
     #[command(name = "list")]
     List {
         #[arg(long, default_value = "text")]

@@ -33,6 +33,8 @@ def main():
                 subprocess.run([str(root / "bin" / name), "--version"], check=True)
                 subprocess.run([str(root / "bin" / name), "--help"], check=True)
                 subprocess.run(["codesign", "--verify", str(root / "bin" / name)], check=True)
+            plist = root / "launchd" / "com.infervisor.plow-smi-exporter.plist"
+            subprocess.run(["plutil", "-lint", str(plist)], check=True)
             return
 
         # Export resolved symbols, but fail init after writing a marker. This

@@ -1,5 +1,6 @@
 //! Prometheus metric definitions and registry management.
 
+pub mod driver_metrics;
 pub mod family;
 pub mod gpu_metrics;
 pub mod network_metrics;

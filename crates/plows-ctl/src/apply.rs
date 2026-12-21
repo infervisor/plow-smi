@@ -26,6 +26,11 @@ pub trait PowerControl {
     fn set_cpu_epp(&mut self, epp: &str) -> Result<(), String>;
     /// `index` is the cross-vendor GPU index.
     fn set_gpu_power_limit_mw(&mut self, index: u32, mw: u64) -> Result<(), String>;
+    /// macOS system power mode (`automatic`, `low`, `high`).
+    fn set_system_power_mode(&mut self, mode: &str) -> Result<(), String> {
+        let _ = mode;
+        Err("no system power mode control on this OS".into())
+    }
 }
 
 /// The request on stdin: a profile, or explicit settings.
@@ -74,6 +79,7 @@ enum Write {
     MaxFreq(u64),
     Epp(String),
     GpuLimit { index: u32, mw: u64 },
+    PowerMode(String),
 }
 
 struct Planned {
@@ -170,6 +176,37 @@ fn plan(settings: &Settings, caps: &NodeCaps) -> (Vec<Planned>, Vec<Outcome>, Ve
         }
     }
 
+    if let Some(mode) = &settings.system.power_mode {
+        let o = Outcome::new("system", "power_mode", mode.clone());
+        match &caps.system {
+            None => unsupported.push(o.with(
+                Status::Unsupported,
+                Some("no system power mode control on this OS".into()),
+            )),
+            Some(sys) => {
+                let o = o.from_value(sys.power_mode.clone().map(Value::from));
+                if !sys.settable {
+                    let why = sys
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "the power mode cannot be set".into());
+                    unsupported.push(o.with(Status::Unsupported, Some(why)));
+                } else if sys.power_modes.iter().any(|m| m == mode) {
+                    ok.push(Planned {
+                        same: sys.power_mode.as_ref() == Some(mode),
+                        outcome: o,
+                        write: Write::PowerMode(mode.clone()),
+                    });
+                } else {
+                    refused.push(refuse(
+                        o,
+                        format!("not offered here (has: {})", sys.power_modes.join(" ")),
+                    ));
+                }
+            }
+        }
+    }
+
     for (&index, g) in &settings.gpus {
         let Some(w) = g.power_limit_w else { continue };
         let target = format!("gpu{index}");
@@ -214,6 +251,9 @@ fn unsupported_outcome(u: Unsupported) -> Outcome {
 
 /// What the node reports now for one outcome's setting.
 fn read_back(o: &Outcome, caps: &NodeCaps) -> Option<Value> {
+    if o.target == "system" {
+        return caps.system.as_ref()?.power_mode.clone().map(Value::from);
+    }
     if o.target == "cpu" {
         let cpu = caps.cpu.as_ref()?;
         return match o.setting.as_str() {
@@ -284,6 +324,7 @@ pub fn apply(req: &ApplyRequest, ctl: &mut dyn PowerControl, dry_run: bool) -> A
             Write::MaxFreq(k) => ctl.set_cpu_max_freq_khz(*k),
             Write::Epp(e) => ctl.set_cpu_epp(e),
             Write::GpuLimit { index, mw } => ctl.set_gpu_power_limit_mw(*index, *mw),
+            Write::PowerMode(m) => ctl.set_system_power_mode(m),
         };
         wrote = true;
         match res {
@@ -367,10 +408,83 @@ mod tests {
                 .current = Some(v);
             Ok(())
         }
+        fn set_system_power_mode(&mut self, m: &str) -> Result<(), String> {
+            self.writes.push(format!("power_mode={m}"));
+            self.caps.system.as_mut().unwrap().power_mode = Some(m.into());
+            Ok(())
+        }
+    }
+
+    /// An Apple Silicon Mac: no cpufreq, a read-only GPU, a power mode.
+    fn mac(settable: bool) -> NodeCaps {
+        NodeCaps {
+            system: Some(crate::caps::SystemPowerCaps {
+                mechanism: "pmset".into(),
+                power_mode: Some("automatic".into()),
+                power_modes: vec!["automatic".into(), "low".into()],
+                settable,
+                error: None,
+            }),
+            cpu: None,
+            gpus: vec![GpuCaps {
+                vendor: "apple".into(),
+                power_limit_settable: false,
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn mac_power_saving_sets_low_power_mode_and_reads_it_back() {
+        let mut f = Fake::new(mac(true));
+        let r = apply(&profile(Profile::PowerSaving), &mut f, false);
+        assert_eq!(f.writes, vec!["power_mode=low"]);
+        assert_eq!(r.applied.len(), 1);
+        assert_eq!(r.applied[0].target, "system");
+        assert_eq!(r.applied[0].actual, Some(json!("low")));
+        // CPU and GPU are listed as unsupported, with the reason.
+        assert!(r.unsupported.iter().any(|o| o.target == "cpu"
+            && o.reason
+                .as_deref()
+                .unwrap()
+                .contains("power mode is used instead")));
+        assert!(r.unsupported.iter().any(|o| o.target == "gpu0"));
+        assert_eq!(r.exit_code(), 2);
+    }
+
+    #[test]
+    fn mac_power_mode_dry_run_unchanged_and_refusals_never_write() {
+        let mut f = Fake::new(mac(true));
+        let r = apply(&profile(Profile::Balanced), &mut f, false);
+        assert_eq!(r.unchanged.len(), 1, "automatic is already set");
+        let r = apply(&profile(Profile::PowerSaving), &mut f, true);
+        assert_eq!(r.applied[0].status, Status::Planned);
+        let high = ApplyRequest {
+            profile: None,
+            settings: Some(Settings {
+                system: crate::profile::SystemSettings {
+                    power_mode: Some("high".into()),
+                },
+                ..Default::default()
+            }),
+        };
+        let r = apply(&high, &mut f, false);
+        assert_eq!(r.refused.len(), 1, "this Mac has no High Power Mode");
+        assert!(f.writes.is_empty());
+        // Not settable (pmset missing): unsupported, nothing written.
+        let mut f = Fake::new(mac(false));
+        let r = apply(&profile(Profile::PowerSaving), &mut f, false);
+        assert!(r.unsupported.iter().any(|o| o.target == "system"));
+        assert!(f.writes.is_empty());
+        // Linux nodes: a power mode request is unsupported.
+        let mut f = Fake::new(node());
+        let r = apply(&high, &mut f, false);
+        assert_eq!(r.unsupported[0].target, "system");
     }
 
     fn node() -> NodeCaps {
         NodeCaps {
+            system: None,
             cpu: Some(acpi_cpu()),
             gpus: vec![mi350x(0), mi350x(1)],
         }
@@ -419,6 +533,7 @@ mod tests {
         let req = ApplyRequest {
             profile: None,
             settings: Some(Settings {
+                system: Default::default(),
                 cpu: CpuSettings {
                     governor: Some("ondemand".into()),
                     ..Default::default()
@@ -469,6 +584,7 @@ mod tests {
         let req = ApplyRequest {
             profile: None,
             settings: Some(Settings {
+                system: Default::default(),
                 cpu: CpuSettings {
                     governor: Some("turbo".into()),
                     ..Default::default()
@@ -493,6 +609,7 @@ mod tests {
         let req = ApplyRequest {
             profile: None,
             settings: Some(Settings {
+                system: Default::default(),
                 cpu: CpuSettings {
                     max_freq_khz: Some(5_008_007),
                     ..Default::default()
@@ -531,6 +648,7 @@ mod tests {
     #[test]
     fn a_failed_write_is_partial() {
         let mut f = Fake::new(NodeCaps {
+            system: None,
             cpu: Some(pstate_cpu()),
             gpus: vec![],
         });
@@ -558,6 +676,7 @@ mod tests {
     #[test]
     fn nothing_possible_is_exit_1() {
         let mut f = Fake::new(NodeCaps {
+            system: None,
             cpu: None,
             gpus: vec![GpuCaps {
                 power_limit_settable: false,

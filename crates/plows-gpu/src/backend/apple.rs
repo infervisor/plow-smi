@@ -1,6 +1,11 @@
 //! Apple Silicon backend: thread-confined native handles and non-blocking snapshots.
 
-use crate::{DeviceMetrics, GpuBackend, GpuDevice, GpuError, Result, SocMetrics, Vendor};
+use std::sync::Arc;
+
+use crate::{
+    DeviceMetrics, GpuBackend, GpuDevice, GpuDriverMetrics, GpuProcessInfo, Result, SocMetrics,
+    Vendor,
+};
 
 /// Read-only Apple Silicon GPU/SoC backend.
 ///
@@ -8,19 +13,13 @@ use crate::{DeviceMetrics, GpuBackend, GpuDevice, GpuError, Result, SocMetrics, 
 /// No subprocesses, privilege escalation, or sleeps occur in `refresh()`.
 pub struct AppleBackend {
     identity: GpuDevice,
-    metrics: std::sync::Arc<DeviceMetrics>,
+    driver_version: Option<String>,
+    metrics: Arc<DeviceMetrics>,
+    processes: Arc<Vec<GpuProcessInfo>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    worker: Worker,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-type PublishedSample = Option<(std::time::Instant, std::sync::Arc<DeviceMetrics>)>;
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-struct Worker {
-    latest: std::sync::Arc<std::sync::Mutex<PublishedSample>>,
-    stop: std::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    sampler: super::sampler::Sampler<crate::ffi::apple::AppleSample>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    started: std::time::Instant,
 }
 
 impl AppleBackend {
@@ -28,68 +27,31 @@ impl AppleBackend {
     pub fn try_load() -> Result<Self> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            use std::sync::{mpsc, Arc, Mutex};
-            use std::time::{Duration, Instant};
-            let latest = Arc::new(Mutex::new(None));
-            let shared = Arc::clone(&latest);
-            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-            let (stop, stopping) = mpsc::channel();
-            let thread = std::thread::Builder::new()
-                .name("plows-apple-sampler".into())
-                .spawn(move || {
-                    let mut sampler = match crate::ffi::apple::AppleSampler::new() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    let _ = ready_tx.send(Ok(sampler.identity().clone()));
-                    loop {
-                        let started = Instant::now();
-                        let metrics = sampler.sample();
-                        if let Ok(mut slot) = shared.lock() {
-                            *slot = Some((Instant::now(), Arc::new(metrics)));
-                        }
-                        // Interruptible wait; shutdown never waits for a full sampling interval.
-                        let remaining = Duration::from_secs(1).saturating_sub(started.elapsed());
-                        if !matches!(
-                            stopping.recv_timeout(remaining),
-                            Err(mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|e| GpuError::InitializationFailed(e.to_string()))?;
-            let worker = Worker {
-                latest,
-                stop,
-                thread: Some(thread),
-            };
-            let identity = ready_rx
-                .recv()
-                .map_err(|e| GpuError::InitializationFailed(e.to_string()))??;
+            use std::time::Duration;
+            let started = std::time::Instant::now();
+            let (sampler, (identity, driver_version)) = super::sampler::Sampler::start(
+                "plows-apple-sampler",
+                Duration::from_secs(1),
+                || {
+                    let sampler = crate::ffi::apple::AppleSampler::new()?;
+                    let info = (sampler.identity().clone(), sampler.driver_version());
+                    Ok((sampler, info))
+                },
+                |sampler| sampler.sample(),
+            )?;
             Ok(Self {
                 identity,
+                driver_version,
                 metrics: Arc::new(DeviceMetrics::default()),
-                worker,
+                processes: Arc::new(Vec::new()),
+                sampler,
+                started,
             })
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        Err(GpuError::Unsupported(
+        Err(crate::GpuError::Unsupported(
             "Apple Silicon requires arm64 macOS".into(),
         ))
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -106,17 +68,24 @@ impl GpuBackend for AppleBackend {
     fn refresh(&mut self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let current = self.worker.latest.lock().ok().and_then(|slot| {
-                slot.as_ref()
-                    .filter(|(time, _)| time.elapsed() < std::time::Duration::from_secs(3))
-                    .map(|(_, metrics)| std::sync::Arc::clone(metrics))
-            });
-            if let Some(current) = current {
-                self.metrics = current;
+            if let Some(sample) = self.sampler.latest(std::time::Duration::from_secs(3)) {
+                self.metrics = Arc::new(sample.metrics.clone());
+                self.processes = Arc::new(sample.processes.clone());
             } else if self.metrics.soc.is_some() {
-                self.metrics = std::sync::Arc::new(DeviceMetrics::default());
+                self.metrics = Arc::new(DeviceMetrics::default());
+                self.processes = Arc::new(Vec::new());
             }
         }
+    }
+    fn wait_ready(&mut self, timeout: std::time::Duration) {
+        // Energy and per-process GPU time need two samples one second apart.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.sampler.wait_newer(
+            self.started + std::time::Duration::from_millis(900),
+            timeout,
+        );
+        let _ = timeout;
+        self.refresh();
     }
     fn utilization(&self, id: usize) -> Option<f32> {
         (id == 0).then_some(self.metrics.utilization).flatten()
@@ -133,8 +102,8 @@ impl GpuBackend for AppleBackend {
     fn power_usage(&self, id: usize) -> Option<f32> {
         (id == 0).then_some(self.metrics.power_usage).flatten()
     }
-    fn fan_speed(&self, _id: usize) -> Option<f32> {
-        None
+    fn fan_speed(&self, id: usize) -> Option<f32> {
+        (id == 0).then_some(self.metrics.fan_speed).flatten()
     }
     fn clock_graphics(&self, id: usize) -> Option<u32> {
         (id == 0).then_some(self.metrics.clock_graphics).flatten()
@@ -142,8 +111,17 @@ impl GpuBackend for AppleBackend {
     fn clock_memory(&self, _id: usize) -> Option<u32> {
         None
     }
+    fn driver_version(&self) -> Option<String> {
+        self.driver_version.clone()
+    }
+    fn collect_processes(&self) -> Vec<GpuProcessInfo> {
+        self.processes.as_ref().clone()
+    }
     fn soc_metrics(&self, id: usize) -> Option<SocMetrics> {
         (id == 0).then(|| self.metrics.soc.clone()).flatten()
+    }
+    fn driver_metrics(&self, id: usize) -> Option<GpuDriverMetrics> {
+        (id == 0).then(|| self.metrics.driver.clone()).flatten()
     }
 }
 
@@ -231,7 +209,7 @@ mod tests {
     fn unsupported_hosts_fail_soft() {
         assert!(matches!(
             AppleBackend::try_load(),
-            Err(GpuError::Unsupported(_))
+            Err(crate::GpuError::Unsupported(_))
         ));
     }
 }

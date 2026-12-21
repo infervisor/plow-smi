@@ -14,11 +14,16 @@ pub fn gpu_info(index: u32, format: &OutputFormat) -> Result<()> {
     }
     let mut backend = AppleBackend::try_load()?;
     // One-shot inspection waits for the initial delta; continuous consumers never wait.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    backend.refresh();
+    backend.wait_ready(std::time::Duration::from_millis(2500));
     let device = backend.devices().remove(0);
     let m = backend.snapshot(0).unwrap_or_default();
-    let soc = m.soc.unwrap_or_default();
+    let soc = m.soc.clone().unwrap_or_default();
+    let driver = m.driver.clone().unwrap_or_default();
+    let processes: Vec<_> = backend
+        .collect_processes()
+        .into_iter()
+        .map(|p| serde_json::json!({"pid": p.pid, "type": p.process_type, "gpu_percent": p.gpu_utilization}))
+        .collect();
     let engine = |e: &EngineMetrics| {
         serde_json::json!({
             "utilization_percent": e.utilization, "power_watts": e.power_watts,
@@ -28,9 +33,21 @@ pub fn gpu_info(index: u32, format: &OutputFormat) -> Result<()> {
     let info = serde_json::json!({
         "index": 0, "vendor": "apple", "name": device.model, "uuid": device.uuid,
         "architecture": device.architecture, "read_only": true,
+        "driver_version": backend.driver_version(),
         "cpu": engine(&soc.cpu),
         "cpu_clusters": soc.cpu_clusters.iter().map(|c| serde_json::json!({"name": c.name, "metrics": engine(&c.metrics)})).collect::<Vec<_>>(),
-        "gpu": {"utilization_percent": m.utilization, "power_watts": m.power_usage, "clock_mhz": m.clock_graphics, "temperature_celsius": m.temperature},
+        "gpu": {
+            "utilization_percent": m.utilization, "power_watts": m.power_usage, "clock_mhz": m.clock_graphics,
+            "temperature_celsius": m.temperature, "cores": driver.core_count,
+            "active_residency_percent": driver.active_residency,
+            "renderer_utilization_percent": driver.renderer_utilization,
+            "tiler_utilization_percent": driver.tiler_utilization,
+            "shared_memory_in_use_bytes": driver.shared_memory_in_use_bytes,
+            "shared_memory_allocated_bytes": driver.shared_memory_allocated_bytes,
+            "recoveries": driver.recoveries,
+        },
+        "fans": soc.fans.iter().map(|f| serde_json::json!({"name": f.name, "rpm": f.rpm, "min_rpm": f.min_rpm, "max_rpm": f.max_rpm})).collect::<Vec<_>>(),
+        "gpu_processes": processes,
         "npu": engine(&soc.npu),
         "unified_memory": {"used_bytes": soc.memory_used_bytes, "total_bytes": soc.memory_total_bytes},
         "compute_power_watts": soc.compute_power_watts, "system_power_watts": soc.system_power_watts,
@@ -58,6 +75,32 @@ pub fn gpu_info(index: u32, format: &OutputFormat) -> Result<()> {
                     display("temperature_celsius", " °C")
                 );
             }
+            println!(
+                "  GPU memory in use: {} (shared){}",
+                driver
+                    .shared_memory_in_use_bytes
+                    .map(crate::format_bytes)
+                    .unwrap_or_else(|| "N/A".into()),
+                driver
+                    .core_count
+                    .map(|c| format!(", {c} GPU cores"))
+                    .unwrap_or_default()
+            );
+            if soc.fans.is_empty() {
+                println!("  Fans: none reported");
+            }
+            for f in &soc.fans {
+                println!(
+                    "  Fan {}: {:.0} RPM{}",
+                    f.name,
+                    f.rpm,
+                    f.max_rpm
+                        .map(|m| format!(" (max {m:.0})"))
+                        .unwrap_or_default()
+                );
+            }
+            println!("  GPU processes: {}", processes.len());
+            println!("  macOS: {}", crate::value_or_na(backend.driver_version()));
             println!(
                 "  Unified memory: {} / {}",
                 soc.memory_used_bytes

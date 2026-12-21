@@ -3,12 +3,16 @@
 mod amd;
 pub(crate) mod apple;
 mod intel;
+mod macgpu;
 mod nvidia;
+#[cfg(target_os = "macos")]
+mod sampler;
 mod tpu;
 
 pub use amd::AmdBackend;
 pub use apple::AppleBackend;
 pub use intel::IntelBackend;
+pub use macgpu::MacGpuBackend;
 pub use nvidia::NvidiaBackend;
 pub use tpu::{TpuBackend, LIBTPU_PATH_ENV};
 

@@ -22,6 +22,6 @@ tracing-subscriber = { workspace = true }
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"
 libc = "0.2"

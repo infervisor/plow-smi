@@ -950,6 +950,7 @@ dependencies = [
  "anyhow",
  "clap",
  "colored",
+ "libc",
  "plows-gpu",
  "serde",
  "serde_json",

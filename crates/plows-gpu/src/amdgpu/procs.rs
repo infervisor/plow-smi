@@ -56,7 +56,8 @@ pub(crate) fn collect(root: &Path, devices: &[Device]) -> Vec<GpuProcessInfo> {
             Some(GpuProcessInfo {
                 pid,
                 gpu_index: idx as u32,
-                gpu_memory_bytes: u.kfd_vram.max(u.drm_vram),
+                gpu_memory_bytes: Some(u.kfd_vram.max(u.drm_vram)),
+                gpu_utilization: None,
                 process_type: match (compute, graphics) {
                     (true, true) => "C+G",
                     (true, false) => "C",
@@ -257,8 +258,14 @@ drm-engine-compute:\t123456 ns\n";
         assert!(!host.root.join("proc").exists());
         let procs = collect(&host.root, &devices);
         assert_eq!(procs.len(), 2);
-        assert_eq!((procs[0].pid, procs[0].gpu_memory_bytes), (42, 1 << 30));
-        assert_eq!((procs[1].pid, procs[1].gpu_memory_bytes), (43, 5 << 30));
+        assert_eq!(
+            (procs[0].pid, procs[0].gpu_memory_bytes),
+            (42, Some(1 << 30))
+        );
+        assert_eq!(
+            (procs[1].pid, procs[1].gpu_memory_bytes),
+            (43, Some(5 << 30))
+        );
         assert!(procs
             .iter()
             .all(|p| p.gpu_index == 0 && p.process_type == "C"));
@@ -291,7 +298,7 @@ drm-engine-compute:\t123456 ns\n";
         for (i, p) in procs.iter().enumerate() {
             assert_eq!(p.pid, (100 + i) as u32);
             assert_eq!(p.gpu_index, 0);
-            assert_eq!(p.gpu_memory_bytes, 0); // Don't mislabel GTT as VRAM.
+            assert_eq!(p.gpu_memory_bytes, Some(0)); // Don't mislabel GTT as VRAM.
             assert_eq!(p.process_type, "G");
         }
     }
@@ -363,13 +370,15 @@ drm-engine-compute:\t123456 ns\n";
                 GpuProcessInfo {
                     pid: 200,
                     gpu_index: 0,
-                    gpu_memory_bytes: 2048 * 1024,
+                    gpu_memory_bytes: Some(2048 * 1024),
+                    gpu_utilization: None,
                     process_type: "G".into(),
                 },
                 GpuProcessInfo {
                     pid: 100,
                     gpu_index: 1,
-                    gpu_memory_bytes: 1282134016,
+                    gpu_memory_bytes: Some(1282134016),
+                    gpu_utilization: None,
                     process_type: "C".into(),
                 },
             ]

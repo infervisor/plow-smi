@@ -101,6 +101,7 @@ static PREVIOUS_LABELS: Mutex<Vec<[String; 5]>> = Mutex::new(Vec::new());
 /// Update all GPU Prometheus gauges from a collection of snapshots.
 pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     super::soc_metrics::update_soc_metrics(snapshots);
+    super::driver_metrics::update_driver_metrics(snapshots);
     let mut previous = PREVIOUS_LABELS.lock().unwrap_or_else(|e| e.into_inner());
     let integer_gauges = [
         &GPU_METRICS.gpu_utilization_percent,

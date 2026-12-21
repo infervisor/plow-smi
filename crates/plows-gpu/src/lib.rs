@@ -70,6 +70,7 @@ pub mod device;
 pub mod error;
 pub mod ffi;
 pub mod loader;
+mod macos;
 pub mod metrics;
 pub mod process;
 pub mod tpu;
@@ -79,8 +80,11 @@ pub use device::{GpuDevice, Vendor};
 pub use error::{GpuError, Result};
 pub use loader::GpuManager;
 pub use metrics::{
-    CpuClusterMetrics, DeviceMetrics, EngineMetrics, GpuBackend, SocMetrics, TemperatureSensor,
+    CpuClusterMetrics, DeviceMetrics, EngineMetrics, FanReading, GpuBackend, GpuDriverMetrics,
+    SocMetrics, TemperatureSensor,
 };
 pub use process::GpuProcessInfo;
 
-pub use backend::{AmdBackend, AppleBackend, IntelBackend, NvidiaBackend, TpuBackend};
+pub use backend::{
+    AmdBackend, AppleBackend, IntelBackend, MacGpuBackend, NvidiaBackend, TpuBackend,
+};

@@ -956,7 +956,7 @@ fn draw_gpu_overview(frame: &mut Frame, app: &App, area: Rect) {
 /// Rows a GPU needs in the full overview layout.
 fn gpu_full_height(gpu: &plows_exporter::collector::GpuSnapshot) -> u16 {
     if gpu.vendor == "apple" {
-        6
+        7
     } else {
         3
     }
@@ -1382,6 +1382,31 @@ fn apple_engine_line(name: &str, engine: &plows_gpu::EngineMetrics, width: usize
     ])
 }
 
+/// GPU memory the driver has in use (shared), cores and fan speeds.
+fn apple_driver_line(
+    driver: Option<&plows_gpu::GpuDriverMetrics>,
+    fans: &[plows_gpu::FanReading],
+) -> String {
+    let d = driver.cloned().unwrap_or_default();
+    let mem = d
+        .shared_memory_in_use_bytes
+        .map(fmt_bytes_long)
+        .unwrap_or_else(|| "N/A".into());
+    let cores = d
+        .core_count
+        .map(|c| format!(" · {c} GPU cores"))
+        .unwrap_or_default();
+    let fans = if fans.is_empty() {
+        "no fan".to_string()
+    } else {
+        fans.iter()
+            .map(|f| format!("{:.0} RPM", f.rpm))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(" GPU memory in use: {mem} (shared){cores} · Fans: {fans}")
+}
+
 fn draw_apple_row(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnapshot, area: Rect) {
     let soc = gpu.soc.clone().unwrap_or_default();
     let engine = plows_gpu::EngineMetrics {
@@ -1415,6 +1440,7 @@ fn draw_apple_row(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnapsho
                 power(soc.compute_power_watts),
                 power(soc.system_power_watts)
             )),
+            Line::from(apple_driver_line(gpu.driver.as_ref(), &soc.fans)),
         ]),
         area,
     );
@@ -1796,9 +1822,9 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect, scroll: usize) {
         .max()
         .unwrap_or(4)
         .clamp(4, 16);
-    // PID, DEV, TYPE, CPU%, MEM, DEV MEM; the command takes the rest.
+    // PID, DEV, TYPE, GPU%, CPU%, MEM, DEV MEM; the command takes the rest.
     let command_w = (inner.width as usize)
-        .saturating_sub(7 + dev_w + 5 + 7 + 8 + 9)
+        .saturating_sub(7 + dev_w + 5 + 6 + 7 + 8 + 9)
         .max(8);
 
     // Header line
@@ -1809,6 +1835,10 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect, scroll: usize) {
             Style::default().fg(MAGENTA).bold(),
         ),
         Span::styled(format!("{:<5}", "TYPE"), Style::default().fg(YELLOW).bold()),
+        Span::styled(
+            format!("{:<6}", "GPU%"),
+            Style::default().fg(MAGENTA).bold(),
+        ),
         Span::styled(format!("{:<7}", "CPU%"), Style::default().fg(GREEN).bold()),
         Span::styled(format!("{:<8}", "MEM"), Style::default().fg(BLUE).bold()),
         Span::styled(
@@ -1833,10 +1863,11 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect, scroll: usize) {
     {
         let on_device = !proc.devices.is_empty();
         let gpu_str = format!("{:<dev_w$}", truncate_str(devs, dev_w - 1));
-        let gpu_mem_str = if proc.gpu_mem_bytes > 0 {
-            fmt_bytes(proc.gpu_mem_bytes)
-        } else {
-            "—".to_string()
+        let gpu_mem_str = gpu_mem_cell(on_device, proc.gpu_mem_bytes);
+        let gpu_util_str = match (on_device, proc.gpu_util) {
+            (true, Some(u)) => format!("{u:.0}"),
+            (true, None) => "N/A".to_string(),
+            (false, _) => "—".to_string(),
         };
 
         let type_color = match proc.proc_type.as_str() {
@@ -1859,6 +1890,10 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect, scroll: usize) {
                 Style::default().fg(type_color),
             ),
             Span::styled(
+                format!("{:<6}", gpu_util_str),
+                Style::default().fg(if on_device { MAGENTA } else { DARK_GRAY }),
+            ),
+            Span::styled(
                 format!("{:<7.1}", proc.cpu_percent),
                 Style::default().fg(cpu_color),
             ),
@@ -1877,6 +1912,17 @@ fn draw_process_table(frame: &mut Frame, app: &App, area: Rect, scroll: usize) {
 
     let para = Paragraph::new(lines);
     frame.render_widget(para, inner);
+}
+
+/// DEV MEM cell: bytes when known, `N/A` when the driver does not attribute
+/// memory per process, a dash for CPU-only rows.
+fn gpu_mem_cell(on_device: bool, bytes: Option<u64>) -> String {
+    match (on_device, bytes) {
+        (true, Some(b)) if b > 0 => fmt_bytes(b),
+        (true, Some(_)) => "—".to_string(),
+        (true, None) => "N/A".to_string(),
+        (false, _) => "—".to_string(),
+    }
 }
 
 // ─── Footer ─────────────────────────────────────────────────────────────────
@@ -2066,6 +2112,25 @@ mod apple_tests {
             .collect();
         assert!(text.contains("ANE") && text.contains("N/A"));
         assert!(text.contains("shared, not VRAM"));
+        assert!(text.contains("GPU memory in use: N/A (shared)") && text.contains("no fan"));
+    }
+
+    #[test]
+    fn apple_driver_line_shows_shared_memory_cores_and_fans() {
+        let d = plows_gpu::GpuDriverMetrics {
+            shared_memory_in_use_bytes: Some(3 << 30),
+            core_count: Some(20),
+            ..Default::default()
+        };
+        let fans = [plows_gpu::FanReading {
+            name: "fan0".into(),
+            rpm: 1800.4,
+            min_rpm: None,
+            max_rpm: Some(6000.0),
+        }];
+        let line = apple_driver_line(Some(&d), &fans);
+        assert!(line.contains("(shared) · 20 GPU cores"), "{line}");
+        assert!(line.ends_with("Fans: 1800 RPM"), "{line}");
     }
 
     fn render_gpu_metrics(gpu: &plows_exporter::collector::GpuSnapshot) -> String {

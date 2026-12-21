@@ -11,7 +11,10 @@ use crate::cpu::CpuCaps;
 use crate::profile::{Profile, Resolution};
 
 /// Version of the `capabilities` / `apply` JSON contract.
-pub const CONTRACT_VERSION: u32 = 2;
+///
+/// 3: optional `system` block (macOS power mode) in capabilities, settings
+/// and the node read-back; absent elsewhere.
+pub const CONTRACT_VERSION: u32 = 3;
 
 /// A GPU's power limits in milliwatts. `None` means "not reported", never 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,11 +63,31 @@ pub struct GpuCaps {
     pub perf_level: Option<String>,
 }
 
+/// A system-wide power mode (macOS `pmset`): the control macOS offers in
+/// place of CPU frequency and GPU power limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPowerCaps {
+    /// How it is set (`pmset`).
+    pub mechanism: String,
+    /// `automatic`, `low` or `high`; `None` when it could not be read.
+    pub power_mode: Option<String>,
+    /// Modes this machine accepts.
+    pub power_modes: Vec<String>,
+    /// The mode can be written. Writing still needs root; apply reports errors.
+    pub settable: bool,
+    /// Why the mode could not be read, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// The hardware facts profiles are resolved against.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeCaps {
     pub cpu: Option<CpuCaps>,
     pub gpus: Vec<GpuCaps>,
+    /// macOS only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<SystemPowerCaps>,
 }
 
 /// `plows-ctl capabilities --format json`.
@@ -74,6 +97,9 @@ pub struct Capabilities {
     pub plows_ctl_version: String,
     pub cpu: Option<CpuCaps>,
     pub gpus: Vec<GpuCaps>,
+    /// System power mode (macOS only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<SystemPowerCaps>,
     /// What each profile would set on *this* node, and what it cannot.
     pub profiles: BTreeMap<String, Resolution>,
 }
@@ -89,6 +115,7 @@ impl Capabilities {
             plows_ctl_version: env!("CARGO_PKG_VERSION").to_string(),
             cpu: node.cpu,
             gpus: node.gpus,
+            system: node.system,
             profiles,
         }
     }

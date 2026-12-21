@@ -11,6 +11,12 @@ use crate::{
 };
 
 fn init_backend() -> Result<NvidiaBackend> {
+    if cfg!(target_os = "macos") {
+        anyhow::bail!(
+            "NVIDIA GPUs are not supported by current macOS (no NVML). {}",
+            crate::macgpu::READ_ONLY
+        );
+    }
     NvidiaBackend::try_load().map_err(|e| {
         anyhow::anyhow!(
             "Failed to initialize NVML via plows-gpu. Ensure NVIDIA drivers are installed.\n\

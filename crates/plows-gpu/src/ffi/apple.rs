@@ -2,111 +2,35 @@
 //!
 //! IOReport is private: channel absence, malformed tables, and missing symbols
 //! leave individual metrics unavailable. Public sysctl/Mach counters remain usable.
+//! Shared CoreFoundation, IOKit, SMC and GPU-driver access lives in `ffi::macos`.
 
+use super::macos::{
+    cf_string, dynamic_api, get, os_version, string, sys_string, sys_u32, sys_u64, AccelReader,
+    KitApi, Owned, Ref, Smc, SmcReadings, IOKIT,
+};
 use crate::backend::apple::{energy_watts, residency};
+use crate::macos::{ProcessTracker, SensorRole};
 use crate::{
-    CpuClusterMetrics, DeviceMetrics, EngineMetrics, GpuDevice, GpuError, Result, SocMetrics,
-    TemperatureSensor, Vendor,
+    CpuClusterMetrics, DeviceMetrics, EngineMetrics, GpuDevice, GpuDriverMetrics, GpuError,
+    GpuProcessInfo, Result, SocMetrics, TemperatureSensor, Vendor,
 };
 use core_foundation_sys::{
     array::{
         kCFTypeArrayCallBacks, CFArrayAppendValue, CFArrayCreateMutable, CFArrayGetCount,
         CFArrayGetTypeID, CFArrayGetValueAtIndex,
     },
-    base::{CFGetTypeID, CFRelease},
+    base::CFGetTypeID,
     data::{CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID},
     dictionary::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
-        CFDictionaryCreateMutableCopy, CFDictionaryGetTypeID, CFDictionaryGetValue,
-        CFDictionarySetValue,
+        CFDictionaryCreateMutableCopy, CFDictionarySetValue,
     },
     number::{kCFNumberSInt32Type, CFNumberCreate},
-    string::{
-        kCFStringEncodingUTF8, CFStringCreateWithCString, CFStringGetCString, CFStringGetTypeID,
-    },
 };
-use libloading::Library;
-use std::{
-    ffi::{c_void, CStr, CString},
-    mem::size_of,
-    ptr::{null, null_mut},
-    time::Instant,
-};
+use std::{ffi::CString, ptr::null, time::Instant};
 
 extern "C" {
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
-}
-
-type Ref = *const c_void;
-
-/// Own one Create/Copy-rule CoreFoundation reference.
-struct Owned(Ref);
-impl Owned {
-    fn new(raw: Ref) -> Option<Self> {
-        (!raw.is_null()).then_some(Self(raw))
-    }
-}
-impl Drop for Owned {
-    fn drop(&mut self) {
-        // SAFETY: every Owned originates from a Create/Copy API returning a CF object.
-        unsafe {
-            CFRelease(self.0);
-        }
-    }
-}
-
-fn cf_string(value: &str) -> Option<Owned> {
-    let value = CString::new(value).ok()?;
-    // SAFETY: CString is terminated and copied by CoreFoundation.
-    Owned::new(
-        unsafe { CFStringCreateWithCString(null(), value.as_ptr(), kCFStringEncodingUTF8) }.cast(),
-    )
-}
-fn string(raw: Ref) -> Option<String> {
-    if raw.is_null() {
-        return None;
-    }
-    let mut buf = [0i8; 512];
-    // SAFETY: pointer is a live borrowed CF value; verify type before conversion.
-    unsafe {
-        if CFGetTypeID(raw) != CFStringGetTypeID()
-            || CFStringGetCString(
-                raw.cast(),
-                buf.as_mut_ptr(),
-                buf.len() as isize,
-                kCFStringEncodingUTF8,
-            ) == 0
-        {
-            return None;
-        }
-        Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
-    }
-}
-fn get(dict: Ref, key: &str) -> Ref {
-    let Some(key) = cf_string(key) else {
-        return null();
-    };
-    // SAFETY: callers provide a live CFDictionary; returned value is borrowed.
-    unsafe {
-        if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
-            return null();
-        }
-        CFDictionaryGetValue(dict.cast(), key.0)
-    }
-}
-
-macro_rules! dynamic_api {
-    ($name:ident { $($field:ident : $symbol:literal : $ty:ty),* $(,)? }) => {
-        struct $name { $($field: $ty,)* _library: Library }
-        impl $name {
-            fn load(path: &str) -> Result<Self> {
-                let library = super::dynlib::open_first(&[path])?;
-                // SAFETY: typed signatures match the OS ABI; the library outlives pointers.
-                $(let $field = unsafe { super::dynlib::resolve_required::<$ty>(&library, concat!($symbol, "\0").as_bytes(), path) }?;)*
-                Ok(Self { $($field,)* _library: library })
-            }
-        }
-    }
 }
 
 dynamic_api!(ReportApi {
@@ -122,18 +46,6 @@ dynamic_api!(ReportApi {
     state_count: "IOReportStateGetCount": unsafe extern "C" fn(Ref) -> i32,
     state_name: "IOReportStateGetNameForIndex": unsafe extern "C" fn(Ref, i32) -> Ref,
     state_time: "IOReportStateGetResidency": unsafe extern "C" fn(Ref, i32) -> i64,
-});
-
-dynamic_api!(KitApi {
-    matching: "IOServiceMatching": unsafe extern "C" fn(*const i8) -> Ref,
-    services: "IOServiceGetMatchingServices": unsafe extern "C" fn(u32, Ref, *mut u32) -> i32,
-    next: "IOIteratorNext": unsafe extern "C" fn(u32) -> u32,
-    release: "IOObjectRelease": unsafe extern "C" fn(u32) -> i32,
-    entry_name: "IORegistryEntryGetName": unsafe extern "C" fn(u32, *mut i8) -> i32,
-    properties: "IORegistryEntryCreateCFProperties": unsafe extern "C" fn(u32, *mut Ref, Ref, u32) -> i32,
-    open: "IOServiceOpen": unsafe extern "C" fn(u32, u32, u32, *mut u32) -> i32,
-    close: "IOServiceClose": unsafe extern "C" fn(u32) -> i32,
-    call: "IOConnectCallStructMethod": unsafe extern "C" fn(u32, u32, Ref, usize, *mut c_void, *mut usize) -> i32,
 });
 
 dynamic_api!(HidApi {
@@ -251,79 +163,6 @@ impl Hid {
             m.temperature = Some(gpu.0 / gpu.1 as f32);
         }
     }
-}
-
-fn registry(api: &KitApi, service: &CStr, mut visit: impl FnMut(u32, &str, Ref)) {
-    // SAFETY: matching dictionary is consumed by services; every iterator/entry is released.
-    unsafe {
-        let matching = (api.matching)(service.as_ptr());
-        if matching.is_null() {
-            return;
-        }
-        let mut iterator = 0;
-        if (api.services)(0, matching, &mut iterator) != 0 {
-            return;
-        }
-        loop {
-            let entry = (api.next)(iterator);
-            if entry == 0 {
-                break;
-            }
-            let mut name = [0i8; 128];
-            let mut properties = null();
-            if (api.entry_name)(entry, name.as_mut_ptr()) == 0
-                && (api.properties)(entry, &mut properties, null(), 0) == 0
-            {
-                if let Some(properties) = Owned::new(properties) {
-                    visit(
-                        entry,
-                        &CStr::from_ptr(name.as_ptr()).to_string_lossy(),
-                        properties.0,
-                    );
-                }
-            }
-            (api.release)(entry);
-        }
-        (api.release)(iterator);
-    }
-}
-
-fn sysctl(name: &CStr) -> Option<Vec<u8>> {
-    let mut len = 0;
-    // SAFETY: sysctlbyname first obtains length, then writes into an allocated buffer.
-    unsafe {
-        if libc::sysctlbyname(name.as_ptr(), null_mut(), &mut len, null_mut(), 0) != 0 || len > 4096
-        {
-            return None;
-        }
-        let mut buf = vec![0; len];
-        if libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            null_mut(),
-            0,
-        ) != 0
-        {
-            return None;
-        }
-        buf.truncate(len);
-        Some(buf)
-    }
-}
-fn sys_string(name: &CStr) -> Option<String> {
-    let buf = sysctl(name)?;
-    Some(
-        String::from_utf8_lossy(&buf)
-            .trim_end_matches('\0')
-            .to_owned(),
-    )
-}
-fn sys_u32(name: &CStr) -> Option<u32> {
-    Some(u32::from_ne_bytes(sysctl(name)?.try_into().ok()?))
-}
-fn sys_u64(name: &CStr) -> Option<u64> {
-    Some(u64::from_ne_bytes(sysctl(name)?.try_into().ok()?))
 }
 
 fn frequencies(dict: Ref, key: &str, scale: u32) -> Vec<u32> {
@@ -643,171 +482,22 @@ impl Report {
     }
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct KeyInfo {
-    size: u32,
-    kind: u32,
-    attributes: u8,
-}
-#[repr(C)]
-#[derive(Default)]
-struct SmcData {
-    key: u32,
-    version: [u8; 6],
-    limits: [u32; 4],
-    info: KeyInfo,
-    result: u8,
-    status: u8,
-    command: u8,
-    value: u32,
-    bytes: [u8; 32],
-}
-struct Smc {
-    conn: u32,
-    api: KitApi,
-    sensors: Vec<(String, KeyInfo)>,
-}
-impl Smc {
-    fn new() -> Option<Self> {
-        let api = KitApi::load("/System/Library/Frameworks/IOKit.framework/IOKit").ok()?;
-        let mut conn = 0;
-        registry(&api, c"AppleSMC", |entry, name, _| {
-            if conn == 0 && (name == "AppleSMCKeysEndpoint" || name == "AppleSMC") {
-                // SAFETY: valid registry entry; connection is owned until Drop.
-                #[allow(deprecated)]
-                unsafe {
-                    (api.open)(entry, libc::mach_task_self(), 0, &mut conn);
-                }
-            }
-        });
-        if conn == 0 {
-            return None;
-        }
-        let mut smc = Self {
-            conn,
-            api,
-            sensors: vec![],
-        };
-        let count = smc.read("#KEY", smc.info("#KEY")?)?;
-        let count = u32::from_be_bytes(count[..4].try_into().ok()?).min(16384);
-        for i in 0..count {
-            let result = smc.call(SmcData {
-                command: 8,
-                value: i,
-                ..Default::default()
-            });
-            let Some(result) = result else {
-                continue;
-            };
-            let bytes = result.key.to_be_bytes();
-            let Ok(key) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            if key.starts_with("Tp")
-                || key.starts_with("Te")
-                || key.starts_with("Ts")
-                || key.starts_with("Tg")
-                || key == "PSTR"
-            {
-                if let Some(info) = smc.info(key) {
-                    if info.size == 4 && info.kind == u32::from_be_bytes(*b"flt ") {
-                        smc.sensors.push((key.into(), info));
-                    }
-                }
-            }
-        }
-        Some(smc)
-    }
-    fn call(&self, request: SmcData) -> Option<SmcData> {
-        let mut output = SmcData::default();
-        let mut len = size_of::<SmcData>();
-        // SAFETY: repr(C) SMC ABI buffers with exact sizes; method 2 performs read requests only.
-        let result = unsafe {
-            (self.api.call)(
-                self.conn,
-                2,
-                (&request as *const SmcData).cast(),
-                len,
-                (&mut output as *mut SmcData).cast(),
-                &mut len,
-            )
-        };
-        (result == 0 && len == size_of::<SmcData>() && output.result == 0).then_some(output)
-    }
-    fn info(&self, key: &str) -> Option<KeyInfo> {
-        Some(
-            self.call(SmcData {
-                key: u32::from_be_bytes(key.as_bytes().try_into().ok()?),
-                command: 9,
-                ..Default::default()
-            })?
-            .info,
-        )
-    }
-    fn read(&self, key: &str, info: KeyInfo) -> Option<[u8; 32]> {
-        Some(
-            self.call(SmcData {
-                key: u32::from_be_bytes(key.as_bytes().try_into().ok()?),
-                command: 5,
-                info,
-                ..Default::default()
-            })?
-            .bytes,
-        )
-    }
-    fn refresh(&self, m: &mut DeviceMetrics) {
-        let mut cpu = (0.0, 0u32);
-        let mut gpu = (0.0, 0u32);
-        let soc = m.soc.as_mut().unwrap();
-        for (name, info) in &self.sensors {
-            let Some(bytes) = self.read(name, *info) else {
-                continue;
-            };
-            let value = f32::from_le_bytes(bytes[..4].try_into().unwrap());
-            if !value.is_finite() {
-                continue;
-            }
-            if name == "PSTR" {
-                if value >= 0.0 {
-                    soc.system_power_watts = Some(value);
-                }
-                continue;
-            }
-            if value <= 0.0 || value > 150.0 {
-                continue;
-            }
-            soc.temperatures.push(TemperatureSensor {
-                name: name.clone(),
-                celsius: value,
-            });
-            let aggregate = if name.starts_with("Tg") {
-                &mut gpu
-            } else {
-                &mut cpu
-            };
-            aggregate.0 += value;
-            aggregate.1 += 1;
-        }
-        soc.cpu.temperature_celsius = (cpu.1 > 0).then(|| cpu.0 / cpu.1 as f32);
-        m.temperature = (gpu.1 > 0).then(|| gpu.0 / gpu.1 as f32);
-    }
-}
-impl Drop for Smc {
-    fn drop(&mut self) {
-        // SAFETY: connection obtained from IOServiceOpen, closed exactly once.
-        unsafe {
-            (self.api.close)(self.conn);
-        }
-    }
+/// One published Apple sample: device metrics plus GPU processes.
+pub(crate) struct AppleSample {
+    pub(crate) metrics: DeviceMetrics,
+    pub(crate) processes: Vec<GpuProcessInfo>,
 }
 
 pub(crate) struct AppleSampler {
     identity: GpuDevice,
+    driver_version: Option<String>,
     base: SocMetrics,
     report: Option<Report>,
     smc: Option<Smc>,
     hid: Option<Hid>,
+    accel: Option<AccelReader>,
+    tracker: ProcessTracker,
+    last_clients: Option<Instant>,
     host: u32,
     previous_cpu: Option<[u32; 4]>,
 }
@@ -818,11 +508,11 @@ impl AppleSampler {
             .ok_or_else(|| GpuError::Unsupported("not an Apple Silicon host".into()))?;
         let mut identity = GpuDevice::new(Vendor::Apple, 0, "apple-soc-0".into(), model.clone());
         identity.architecture = "arm64".into();
-        let kit = KitApi::load("/System/Library/Frameworks/IOKit.framework/IOKit").ok();
+        let kit = KitApi::load(IOKIT).ok();
         let mut tables = [vec![], vec![], vec![]];
         if let Some(kit) = &kit {
             // Platform UUID is locally useful but not exported; avoid leaking hardware identifiers.
-            registry(kit, c"AppleARMIODevice", |_, name, props| {
+            kit.each_service(c"AppleARMIODevice", |_, name, props| {
                 if name != "pmgr" && name != "pmgr-child" {
                     return;
                 }
@@ -884,10 +574,7 @@ impl AppleSampler {
             }
         };
         let smc = Smc::new();
-        let hid = if smc
-            .as_ref()
-            .is_none_or(|s| !s.sensors.iter().any(|(name, _)| name.starts_with('T')))
-        {
+        let hid = if smc.as_ref().is_none_or(|s| !s.has_temperatures()) {
             Hid::new()
         } else {
             None
@@ -895,12 +582,17 @@ impl AppleSampler {
         // SAFETY: Mach returns a send right owned until AppleSampler::drop.
         #[allow(deprecated)]
         let host = unsafe { libc::mach_host_self() };
+        let accel = AccelReader::new();
         Ok(Self {
             identity,
+            driver_version: os_version(),
             base,
             report,
             smc,
             hid,
+            accel,
+            tracker: ProcessTracker::default(),
+            last_clients: None,
             host,
             previous_cpu: None,
         })
@@ -908,7 +600,10 @@ impl AppleSampler {
     pub(crate) fn identity(&self) -> &GpuDevice {
         &self.identity
     }
-    pub(crate) fn sample(&mut self) -> DeviceMetrics {
+    pub(crate) fn driver_version(&self) -> Option<String> {
+        self.driver_version.clone()
+    }
+    pub(crate) fn sample(&mut self) -> AppleSample {
         let mut m = DeviceMetrics {
             soc: Some(self.base.clone()),
             ..Default::default()
@@ -917,7 +612,7 @@ impl AppleSampler {
             report.refresh(&mut m);
         }
         if let Some(smc) = &self.smc {
-            smc.refresh(&mut m);
+            apply_smc(smc.refresh(), &mut m);
         }
         if let Some(hid) = &self.hid {
             hid.refresh(&mut m);
@@ -974,8 +669,71 @@ impl AppleSampler {
                 }
             }
         }
-        m
+        let processes = self.apply_driver(&mut m);
+        AppleSample {
+            metrics: m,
+            processes,
+        }
     }
+
+    /// Merge the GPU driver's own statistics: Activity Monitor's utilization,
+    /// shared memory in use, recoveries and per-process GPU time. IOReport
+    /// residency stays available as `active_residency`.
+    fn apply_driver(&mut self, m: &mut DeviceMetrics) -> Vec<GpuProcessInfo> {
+        let residency = m.utilization;
+        let mut driver = GpuDriverMetrics {
+            active_residency: residency,
+            ..Default::default()
+        };
+        let mut processes = Vec::new();
+        let accel = self.accel.as_ref().and_then(|a| {
+            a.read(true)
+                .into_iter()
+                .find(|x| x.info.vendor == Some(Vendor::Apple))
+        });
+        if let Some(a) = accel {
+            let now = Instant::now();
+            let elapsed = self
+                .last_clients
+                .replace(now)
+                .map(|t| now.duration_since(t).as_secs_f64());
+            processes = self.tracker.update(0, &a.clients, elapsed);
+            if a.stats.device_utilization.is_some() {
+                m.utilization = a.stats.device_utilization;
+            }
+            driver.renderer_utilization = a.stats.renderer_utilization;
+            driver.tiler_utilization = a.stats.tiler_utilization;
+            driver.shared_memory_in_use_bytes = a.stats.in_use_system_memory;
+            driver.shared_memory_allocated_bytes = a.stats.allocated_system_memory;
+            driver.recoveries = a.stats.recoveries;
+            driver.core_count = a.info.core_count;
+        }
+        if driver != GpuDriverMetrics::default() {
+            m.driver = Some(driver);
+        }
+        processes
+    }
+}
+
+/// SMC temperatures, fans and system power into the Apple snapshot. GPU
+/// sensors (`Tg`) give the GPU temperature; CPU and other sensors the CPU's.
+fn apply_smc(r: SmcReadings, m: &mut DeviceMetrics) {
+    let soc = m.soc.as_mut().unwrap();
+    if r.system_power_watts.is_some() {
+        soc.system_power_watts = r.system_power_watts;
+    }
+    soc.cpu.temperature_celsius = r.average(|role| role != SensorRole::Gpu);
+    m.temperature = r.average(|role| role == SensorRole::Gpu);
+    m.fan_speed = r.fan_percent();
+    soc.temperatures.extend(
+        r.temperatures
+            .iter()
+            .map(|(name, celsius, _)| TemperatureSensor {
+                name: name.clone(),
+                celsius: *celsius,
+            }),
+    );
+    soc.fans = r.fans;
 }
 impl Drop for AppleSampler {
     fn drop(&mut self) {

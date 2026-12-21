@@ -92,11 +92,16 @@ jobs:
       - name: Audit Rust dependencies
         if: matrix.system == 'x86_64-linux'
         run: nix develop --command nix shell --inputs-from . nixpkgs#cargo-audit --command cargo audit --deny warnings
-      - name: Test control contracts with mock NVML
+      - name: Test control contracts with mock NVML and a fake pmset
         if: matrix.system == 'x86_64-linux'
         run: |
           nix build .#all --out-link result-workspace
           PLOW_TEST_BIN_DIR=result-workspace/bin python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Test macOS contracts and smoke-test the binaries
+        if: endsWith(matrix.system, '-darwin')
+        run: |
+          nix build .#all --out-link result-workspace
+          PLOW_TEST_BIN_DIR=result-workspace/bin python3 -m unittest scripts/test_macos_contracts.py -v
       - name: Build portable release
         run: nix build '.#packages.${{ matrix.system }}.release' --print-build-logs
       - name: Test archives outside the Nix store

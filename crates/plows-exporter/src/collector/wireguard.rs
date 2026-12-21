@@ -99,6 +99,13 @@ pub fn parse_dump(text: &str) -> Result<Vec<WgInterface>, String> {
     Ok(out)
 }
 
+/// Why `wg` may see nothing on this platform, appended to its errors.
+#[cfg(target_os = "macos")]
+const PLATFORM_HINT: &str = " (macOS: run as root to read /var/run/wireguard; tunnels of the \
+     App Store WireGuard app run inside a Network Extension and are not visible to wg)";
+#[cfg(not(target_os = "macos"))]
+const PLATFORM_HINT: &str = "";
+
 /// The `wg` binary.
 #[derive(Debug, Clone)]
 pub struct WgCommand {
@@ -166,8 +173,9 @@ impl WgCommand {
             Some(s) if !s.success() => {
                 let first = String::from_utf8_lossy(&err);
                 Err(format!(
-                    "wg failed ({s}): {}",
-                    first.lines().next().unwrap_or("").trim()
+                    "wg failed ({s}): {}{}",
+                    first.lines().next().unwrap_or("").trim(),
+                    PLATFORM_HINT
                 ))
             }
             Some(_) => parse_dump(&String::from_utf8_lossy(&out)),

@@ -156,6 +156,17 @@ def bundle_darwin(args, root):
         run("codesign", "--force", "--sign", "-", str(dest))
 
 
+LAUNCHD_PLIST = "com.infervisor.plow-smi-exporter.plist"
+
+
+def add_launchd(source, root):
+    """Ship the launchd daemon definition with macOS archives."""
+    dest = root / "launchd"
+    dest.mkdir(exist_ok=True)
+    shutil.copy2(source / "dist" / "macos" / LAUNCHD_PLIST, dest / LAUNCHD_PLIST)
+    (dest / LAUNCHD_PLIST).chmod(0o644)
+
+
 def write_archive(root, archive):
     """Normalize tar metadata and gzip headers, independent of build time."""
     with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as zipped:
@@ -193,6 +204,7 @@ def main():
         bundle_linux(args, root)
     else:
         bundle_darwin(args, root)
+        add_launchd(args.source, root)
     # Smoke-test the actual relocated entry points, not the Nix executables.
     for binary in BINARIES:
         run(str((root / "bin" / binary).resolve()), "--version")

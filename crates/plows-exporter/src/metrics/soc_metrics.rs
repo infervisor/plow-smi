@@ -91,6 +91,8 @@ struct SocGauges {
     compute_power: GaugeVec,
     system_power: GaugeVec,
     temperatures: GaugeVec,
+    fan_rpm: GaugeVec,
+    fan_max_rpm: GaugeVec,
 }
 impl SocGauges {
     fn new() -> Self {
@@ -122,6 +124,16 @@ impl SocGauges {
                 "apple_temperature_celsius",
                 "Named SMC or IOHID temperature sensors",
                 &["sensor"],
+            ),
+            fan_rpm: gauge(
+                "apple_fan_rpm",
+                "System fan speed from the SMC in RPM",
+                &["fan"],
+            ),
+            fan_max_rpm: gauge(
+                "apple_fan_max_rpm",
+                "Rated maximum system fan speed from the SMC in RPM",
+                &["fan"],
             ),
         }
     }
@@ -169,6 +181,18 @@ impl SocGauges {
                 let _ = self.temperatures.remove_label_values(&labels);
             }
         }
+        for fan in &old.fans {
+            let still = new.and_then(|s| s.fans.iter().find(|f| f.name == fan.name));
+            let labels = [
+                labels[0], labels[1], labels[2], labels[3], labels[4], &fan.name,
+            ];
+            if still.is_none() {
+                let _ = self.fan_rpm.remove_label_values(&labels);
+            }
+            if still.is_none_or(|f| f.max_rpm.is_none()) {
+                let _ = self.fan_max_rpm.remove_label_values(&labels);
+            }
+        }
     }
     fn update(&self, labels: &[&str], soc: &SocMetrics) {
         self.cpu.update(labels, &soc.cpu);
@@ -209,6 +233,17 @@ impl SocGauges {
                 self.temperatures
                     .with_label_values(&labels)
                     .set(sensor.celsius as f64);
+            }
+        }
+        for fan in &soc.fans {
+            let labels = [
+                labels[0], labels[1], labels[2], labels[3], labels[4], &fan.name,
+            ];
+            if fan.rpm.is_finite() {
+                self.fan_rpm.with_label_values(&labels).set(fan.rpm as f64);
+            }
+            if let Some(max) = fan.max_rpm.filter(|m| m.is_finite()) {
+                self.fan_max_rpm.with_label_values(&labels).set(max as f64);
             }
         }
     }

@@ -14,6 +14,8 @@ pub fn run(cmd: CtlCommands) -> Result<()> {
         CtlCommands::Cpu(command) => plows_ctl::cli::run_cpu(command),
         CtlCommands::AppleList { format } => plows_ctl::apple::list_gpus(&format),
         CtlCommands::AppleInfo { gpu, format } => plows_ctl::apple::gpu_info(gpu, &format),
+        CtlCommands::MacosPowerMode { format } => plows_ctl::cli::run_power_mode(&format),
+        CtlCommands::MacosSetPowerMode { mode } => plows_ctl::cli::run_set_power_mode(&mode, TEXT),
         CtlCommands::List { format } => plows_ctl::list::list_all(&format),
         CtlCommands::NvidiaList { format } => plows_ctl::nvidia::list_gpus(&format),
         CtlCommands::NvidiaInfo { gpu, format } => plows_ctl::nvidia::gpu_info(gpu, &format),

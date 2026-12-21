@@ -4,7 +4,7 @@
 use colored::Colorize;
 
 use crate::apply::ApplyReport;
-use crate::caps::Capabilities;
+use crate::caps::{Capabilities, SystemPowerCaps};
 use crate::cpu::CpuCaps;
 use crate::outcome::Outcome;
 
@@ -58,6 +58,19 @@ pub fn print_cpu(c: &CpuCaps) {
     }
 }
 
+pub fn print_system(s: &SystemPowerCaps) {
+    println!("{}", "System power mode (macOS)".cyan().bold());
+    match &s.error {
+        Some(e) => println!("  {}", e.yellow()),
+        None => println!(
+            "  Mode:          {} (available: {}){}",
+            s.power_mode.as_deref().unwrap_or("?"),
+            s.power_modes.join(" "),
+            if s.settable { "" } else { " — read only" }
+        ),
+    }
+}
+
 pub fn print_capabilities(caps: &Capabilities) {
     println!(
         "{}",
@@ -67,9 +80,16 @@ pub fn print_capabilities(caps: &Capabilities) {
         )
         .dimmed()
     );
-    match &caps.cpu {
-        Some(c) => print_cpu(c),
-        None => println!("{}", "CPU: no cpufreq".yellow()),
+    match (&caps.cpu, &caps.system) {
+        (Some(c), _) => print_cpu(c),
+        (None, Some(_)) => println!(
+            "{}",
+            "CPU: macOS exposes no frequency control (see power mode)".yellow()
+        ),
+        (None, None) => println!("{}", "CPU: no cpufreq".yellow()),
+    }
+    if let Some(s) = &caps.system {
+        print_system(s);
     }
     println!("{}", format!("GPUs: {}", caps.gpus.len()).cyan().bold());
     for g in &caps.gpus {
@@ -98,6 +118,9 @@ pub fn print_capabilities(caps: &Capabilities) {
     for (name, r) in &caps.profiles {
         let c = &r.settings.cpu;
         let mut parts = vec![];
+        if let Some(m) = &r.settings.system.power_mode {
+            parts.push(format!("power mode {m}"));
+        }
         if let Some(g) = &c.governor {
             parts.push(format!("governor {g}"));
         }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only hardware smoke tests and exporter cost measurement (stdlib only).
 
-Run with --bin-dir target/release --vendor apple|nvidia. JSON goes to stdout.
-Never changes GPU clocks, limits, CPU policies, or other running workloads.
+Run with --bin-dir target/release --vendor apple|nvidia|amd|intel. JSON goes to stdout.
+On Intel Macs, amd and intel read the macOS GPU driver statistics.
+Never changes GPU clocks, limits, CPU policies, power modes or running workloads.
 """
 import argparse
 import fcntl
@@ -15,6 +16,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -65,6 +67,11 @@ def exporter(binary, vendor, seconds):
             if vendor == 'apple':
                 assert 'apple_unified_memory_total_bytes{' in body
                 assert not any(x.startswith('gpu_memory_total_bytes{') and 'vendor="apple"' in x for x in body.splitlines())
+                # Driver statistics (IOAccelerator) and IOReport residency, side by side.
+                assert 'gpu_shared_memory_in_use_bytes{' in body, 'GPU driver statistics missing'
+                assert 'gpu_active_residency_percent{' in body
+            if sys.platform == 'darwin' and vendor == 'amd':
+                assert 'gpu_memory_total_bytes{' in body, 'dedicated VRAM missing'
             proc.send_signal(signal.SIGTERM)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -124,7 +131,7 @@ def tui(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
-    parser.add_argument('--vendor', choices=['apple', 'nvidia'], required=True)
+    parser.add_argument('--vendor', choices=['apple', 'nvidia', 'amd', 'intel'], required=True)
     parser.add_argument('--seconds', type=int, default=15)
     args = parser.parse_args()
     bins = args.bin_dir.resolve()
@@ -133,6 +140,20 @@ def main():
     info = capture([cli, 'ctl', args.vendor + '-info', '0', '--format', 'json'])
     result = {'vendor': args.vendor, 'binary_bytes': {name: (bins / name).stat().st_size for name in
               ['plow-smi', 'plows-exporter', 'plows-top', 'plows-ctl']}, 'list': listing, 'info': info}
+    if args.vendor == 'apple':
+        gpu = info['gpu']
+        assert info['driver_version'], 'macOS version missing'
+        assert gpu['cores'], 'GPU core count missing from the driver'
+        assert gpu['active_residency_percent'] is not None, 'IOReport residency missing'
+        assert isinstance(info['gpu_processes'], list)
+        result['gpu_processes'] = len(info['gpu_processes'])
+        result['fans'] = info['fans']
+    if sys.platform == 'darwin':
+        # Read only: the power mode is never changed here.
+        result['power_mode'] = capture([cli, 'ctl', 'macos-power-mode', '--format', 'json'])
+        caps = capture([str(bins / 'plows-ctl'), 'capabilities', '--format', 'json'])
+        assert caps['contract_version'] == 3 and 'system' in caps
+        assert all(not g['power_limit_settable'] for g in caps['gpus'])
     result['exporter'] = exporter(bins / 'plows-exporter', args.vendor, args.seconds)
     result['tui'] = tui(bins / 'plow-smi')
     print(json.dumps(result, indent=2))

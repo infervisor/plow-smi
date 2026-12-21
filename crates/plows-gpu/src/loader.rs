@@ -16,7 +16,7 @@ pub struct GpuManager {
 }
 
 impl GpuManager {
-    /// Probe NVIDIA → AMD → Intel → TPU (→ Apple) independently and keep every success.
+    /// Probe NVIDIA → AMD → Intel → TPU (→ macOS GPUs) independently and keep every success.
     pub fn discover() -> Self {
         Self::discover_filtered(|_| true)
     }
@@ -82,6 +82,22 @@ impl GpuManager {
                 Err(e) => {
                     warn!(error = %e, "TPU backend unavailable");
                 }
+            }
+        }
+
+        // Intel Macs: AMD and Intel GPUs through the macOS driver statistics.
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        for vendor in [crate::Vendor::Amd, crate::Vendor::Intel] {
+            if !allows(vendor) {
+                continue;
+            }
+            match crate::MacGpuBackend::try_load(vendor) {
+                Ok(b) => {
+                    info!(devices = b.device_count(), %vendor, "Loaded macOS GPU driver backend");
+                    backends.push(Box::new(b));
+                }
+                Err(GpuError::NoDevices(reason)) => info!(%reason, "No macOS GPU for vendor"),
+                Err(e) => warn!(error = %e, %vendor, "macOS GPU driver backend unavailable"),
             }
         }
 

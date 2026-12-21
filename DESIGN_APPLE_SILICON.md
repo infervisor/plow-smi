@@ -32,7 +32,16 @@ rediscover on each refresh.
   residency and CPU/GPU/ANE energy channels. Energy uses actual elapsed time
   and explicit J/mJ/uJ/nJ units. No frequency-times-voltage power estimates.
 - IOKit: runtime-loaded OS framework, registry DVFS tables read once; SMC
-  read-only sensor requests with cached key metadata.
+  read-only sensor requests with cached key metadata (temperatures, PSTR system
+  power, fans F{n}Ac/Mn/Mx).
+- GPU driver (`IOAccelerator` registry class, `ffi/macos.rs`): the
+  `PerformanceStatistics` dictionary the macOS GPU driver publishes — device,
+  renderer and tiler utilization, GPU memory in use/allocated, recoveries, and
+  `gpu-core-count`. Its user-client children carry the owning PID
+  (`IOUserClientCreator`) and accumulated GPU time per API (`AppUsage`), which
+  gives per-process GPU share. Parsing is pure (`macos.rs`) and unit-tested on
+  every platform; the same reader serves AMD and Intel GPUs on Intel Macs
+  (`backend/macgpu.rs`), which add VRAM, temperature, fan, power and clocks.
 - IOHID: optional runtime-loaded temperature fallback when SMC sensors are
   unavailable; service list and sensor names cached.
 - sysctl/Mach: CPU topology and physical RAM, CPU-load fallback, system-wide
@@ -40,13 +49,20 @@ rediscover on each refresh.
 - CoreFoundation and libSystem: linked macOS system dependencies, not vendor
   SDKs. The executable is native ARM64, not fully static.
 
-Raw pointers stay within `ffi/apple.rs`. Create/Copy CF objects, registry
+Raw pointers stay within `ffi/apple.rs` and `ffi/macos.rs`. Create/Copy CF objects, registry
 handles, SMC connections and Mach send rights are released. No unsafe
 `Send`/`Sync` implementations are used for the Apple backend.
 
 ## Metric semantics
 
-GPU metrics reuse existing `gpu_*` names. CPU/NPU use `apple_cpu_*` and
+GPU metrics reuse existing `gpu_*` names. `gpu_utilization_percent` is the
+driver's device utilization (what Activity Monitor shows); IOReport GPU active
+residency stays available as `gpu_active_residency_percent`. Driver statistics
+add `gpu_renderer_utilization_percent`, `gpu_tiler_utilization_percent`,
+`gpu_shared_memory_{in_use,allocated}_bytes` (system RAM the GPU driver holds,
+not VRAM), `gpu_recovery_count` and `gpu_core_count`. Fans use
+`apple_fan_rpm{fan=...}` and `apple_fan_max_rpm{fan=...}`; `gpu_fan_speed_percent`
+is the average fan speed between each fan's min and max. CPU/NPU use `apple_cpu_*` and
 `apple_npu_*`; tiers use `apple_cpu_cluster_*{cluster=...}`. Sensor temperatures
 use `apple_temperature_celsius{sensor=...}`. Standard device/host labels apply.
 GPU power gauges preserve fractional watts, unlike the previous integer gauges.
@@ -75,8 +91,13 @@ load is used. Power sums require all contributing channel readings to be valid.
 - `plow-smi ctl apple-info --format json` / `plows-ctl apple info`:
   read-only JSON/text inspection. One-shot commands wait 1.1 seconds for a
   complete energy delta; they may report null if sampling is delayed.
-- `plows-ctl capabilities`: Apple appears as read-only; apply rejects power
-  control. No clock limits, power limits, persistence or GPU process accounting.
+- `plows-ctl capabilities`: Apple GPUs appear as read-only; apply rejects GPU
+  power control. No clock limits, power limits or persistence. The system power
+  mode (`pmset` powermode, or lowpowermode/highpowermode on older macOS) is the
+  macOS control: contract v3 `system` object, `settings.system.power_mode`,
+  `plows-ctl macos power-mode | set-power-mode`. Writes need root and are read back.
+- Processes: GPU time share per PID from the driver's user clients; GPU memory
+  per process is not published by macOS and is `null` / `N/A`.
 - `plows-gpu`: direct Rust integration for Plower/PlowRT, with no subprocess or
   HTTP dependency. No C ABI is provided.
 
@@ -87,7 +108,9 @@ explicit error. M1–M3 CPU tables use Hz, M4+ use kHz, GPUs use Hz; newer tier
 tables can be located through `acc-clusters`. Ultra-prefixed CPU/energy channels
 are accepted. Unknown layouts degrade to CPU/memory and optional power metrics.
 M1/M2/M3/M5 and Ultra variants are intended compatibility, not hardware-certified.
-Intel Macs do not gain an Apple backend. Nix package metadata includes ARM64 Darwin.
+Intel Macs do not gain an Apple backend; their AMD/Intel GPUs use `MacGpuBackend`
+over the same IOAccelerator reader. Nix package metadata includes both Darwin
+architectures.
 
 Tests cover energy units and invalid deltas, residency and table mismatch,
 vendor/filter flags, unsupported hosts, missing metric removal and precision.

@@ -358,7 +358,7 @@ impl GpuBackend for TpuBackend {
     }
 
     /// Processes holding a chip's device node open. Per-process HBM is not
-    /// published, so memory is 0 (unknown).
+    /// published, so memory is unknown (`None`).
     fn collect_processes(&self) -> Vec<GpuProcessInfo> {
         tpu::holders(&self.root, &self.chips)
             .into_iter()
@@ -366,7 +366,8 @@ impl GpuBackend for TpuBackend {
                 h.chips.into_iter().map(move |chip| GpuProcessInfo {
                     pid: h.pid,
                     gpu_index: chip as u32,
-                    gpu_memory_bytes: 0,
+                    gpu_memory_bytes: None,
+                    gpu_utilization: None,
                     process_type: "C".into(),
                 })
             })
@@ -993,7 +994,8 @@ mod tests {
             [GpuProcessInfo {
                 pid: 4242,
                 gpu_index: 1,
-                gpu_memory_bytes: 0,
+                gpu_memory_bytes: None,
+                gpu_utilization: None,
                 process_type: "C".into(),
             }]
         );

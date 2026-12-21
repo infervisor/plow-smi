@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Run plows-exporter as a launchd daemon on macOS.
+
+  sudo cp bin/plows-exporter /usr/local/bin/
+  sudo cp launchd/com.infervisor.plow-smi-exporter.plist /Library/LaunchDaemons/
+  sudo launchctl bootstrap system /Library/LaunchDaemons/com.infervisor.plow-smi-exporter.plist
+
+  Stop:  sudo launchctl bootout system/com.infervisor.plow-smi-exporter
+  Logs:  /var/log/plow-smi-exporter.log
+
+  It runs as root so `wg show` can read WireGuard sockets; GPU and system
+  telemetry need no privileges. To run unprivileged, add a UserName key.
+  Edit ProgramArguments to change collectors, bind address or port.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.infervisor.plow-smi-exporter</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/plows-exporter</string>
+        <string>--all</string>
+        <string>--bind</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>9835</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/plow-smi-exporter.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/plow-smi-exporter.log</string>
+</dict>
+</plist>

@@ -5,6 +5,7 @@
 //!   plows-ctl nvidia list | amd list | intel list
 //!   plows-ctl nvidia set-power-limit 0 --watts 300
 //!   plows-ctl amd set-perf 0 --level high
+//!   plows-ctl macos power-mode | macos set-power-mode low
 
 use crate::{OutputFormat, PerfLevel};
 use clap::{Parser, Subcommand};
@@ -27,7 +28,10 @@ enum Commands {
     /// Apple Silicon telemetry (read-only)
     #[command(subcommand)]
     Apple(AppleCommands),
-    /// List every GPU discovered (NVIDIA + AMD + Intel)
+    /// macOS system power mode (the macOS power/performance control)
+    #[command(subcommand)]
+    Macos(MacosCommands),
+    /// List every GPU discovered (all vendors, including Apple and Intel Macs)
     List {
         #[arg(long, default_value = "text")]
         format: OutputFormat,
@@ -81,6 +85,22 @@ enum AppleCommands {
     Info {
         #[arg(default_value_t = 0)]
         gpu: u32,
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MacosCommands {
+    /// Show the system power mode and the modes this Mac offers
+    PowerMode {
+        #[arg(long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Set the system power mode on every power source (needs root)
+    SetPowerMode {
+        /// automatic, low or high
+        mode: String,
         #[arg(long, default_value = "text")]
         format: OutputFormat,
     },
@@ -297,6 +317,10 @@ pub fn run() -> anyhow::Result<()> {
         Commands::Amd(cmd) => run_amd(cmd),
         Commands::Intel(cmd) => run_intel(cmd),
         Commands::Cpu(cmd) => run_cpu(cmd),
+        Commands::Macos(MacosCommands::PowerMode { format }) => run_power_mode(&format),
+        Commands::Macos(MacosCommands::SetPowerMode { mode, format }) => {
+            run_set_power_mode(&mode, &format)
+        }
         Commands::Capabilities { format } => run_capabilities(&format),
         Commands::Apply { dry_run, format } => run_apply(dry_run, &format),
     }
@@ -312,6 +336,9 @@ fn wants_json(c: &Commands) -> bool {
             is_json(format)
         }
         Commands::Capabilities { format } | Commands::Apply { format, .. } => is_json(format),
+        Commands::Macos(
+            MacosCommands::PowerMode { format } | MacosCommands::SetPowerMode { format, .. },
+        ) => is_json(format),
         Commands::Cpu(
             CpuCommands::Info { format }
             | CpuCommands::SetGovernor { format, .. }
@@ -351,9 +378,60 @@ pub fn run_apply(dry_run: bool, format: &OutputFormat) -> anyhow::Result<()> {
     std::process::exit(report.exit_code());
 }
 
+/// `macos power-mode`: the current mode and what this Mac offers.
+pub fn run_power_mode(format: &OutputFormat) -> anyhow::Result<()> {
+    use crate::apply::PowerControl;
+    let system = crate::system::SystemControl::load()
+        .read()
+        .system
+        .ok_or_else(|| anyhow::anyhow!("the system power mode is a macOS control"))?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&system)?),
+        OutputFormat::Text => crate::report::print_system(&system),
+    }
+    Ok(())
+}
+
+/// `macos set-power-mode`: validated like `apply`, written once, read back.
+pub fn run_set_power_mode(mode: &str, format: &OutputFormat) -> anyhow::Result<()> {
+    let req = crate::apply::ApplyRequest {
+        profile: None,
+        settings: Some(crate::profile::Settings {
+            system: crate::profile::SystemSettings {
+                power_mode: Some(mode.to_string()),
+            },
+            ..Default::default()
+        }),
+    };
+    let mut ctl = crate::system::SystemControl::load();
+    let report = crate::apply::apply(&req, &mut ctl, false);
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputFormat::Text => crate::report::print_apply(&report),
+    }
+    anyhow::ensure!(report.exit_code() == 0, "the power mode was not set");
+    Ok(())
+}
+
 pub fn run_cpu(cmd: CpuCommands) -> anyhow::Result<()> {
     use crate::cpu::CpuFreq;
     let cpu = CpuFreq::system();
+    if cfg!(target_os = "macos") && cpu.read().is_none() {
+        if let CpuCommands::Info { format } = &cmd {
+            return run_power_mode(format).map(|()| {
+                if let OutputFormat::Text = format {
+                    println!(
+                        "CPU: macOS exposes no CPU frequency control; the system power mode \
+                         above is the control. Per-cluster frequency and power: plows-ctl apple info"
+                    );
+                }
+            });
+        }
+        anyhow::bail!(
+            "macOS exposes no CPU governor, frequency or EPP control; use \
+             `plows-ctl macos set-power-mode automatic|low|high`"
+        );
+    }
     let caps = || {
         cpu.read()
             .ok_or_else(|| anyhow::anyhow!("no cpufreq on this machine"))

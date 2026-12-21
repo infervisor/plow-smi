@@ -9,6 +9,8 @@ pub mod caps;
 pub mod cpu;
 pub mod intel;
 pub mod list;
+pub mod macgpu;
+pub mod macos;
 pub mod nvidia;
 pub mod outcome;
 pub mod profile;

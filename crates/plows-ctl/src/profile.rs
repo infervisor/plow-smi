@@ -71,11 +71,27 @@ pub struct GpuSettings {
     pub power_limit_w: Option<u32>,
 }
 
+/// System-wide settings (macOS power mode).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSettings {
+    /// `automatic`, `low` or `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_mode: Option<String>,
+}
+
+impl SystemSettings {
+    pub fn is_empty(&self) -> bool {
+        self.power_mode.is_none()
+    }
+}
+
 /// Explicit settings, or what a profile resolved to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "CpuSettings::is_empty")]
     pub cpu: CpuSettings,
+    #[serde(default, skip_serializing_if = "SystemSettings::is_empty")]
+    pub system: SystemSettings,
     /// Keyed by the cross-vendor GPU index, as a string in JSON.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpus: BTreeMap<u32, GpuSettings>,
@@ -191,17 +207,49 @@ fn resolve_cpu(profile: Profile, cpu: &CpuCaps, out: &mut Resolution) {
     }
 }
 
+/// macOS power mode: High Power where the Mac has it, else Automatic, for
+/// performance; Automatic for balanced; Low Power for power-saving.
+fn resolve_system(profile: Profile, system: &crate::caps::SystemPowerCaps, out: &mut Resolution) {
+    let has = |m: &str| system.power_modes.iter().any(|x| x == m);
+    let want = match profile {
+        Profile::Performance if has("high") => Some("high"),
+        Profile::Performance | Profile::Balanced => has("automatic").then_some("automatic"),
+        Profile::PowerSaving => has("low").then_some("low"),
+    };
+    match want {
+        Some(m) if system.settable => out.settings.system.power_mode = Some(m.into()),
+        _ => out.unsupported.push(Unsupported {
+            target: "system".into(),
+            setting: "power_mode".into(),
+            reason: system
+                .error
+                .clone()
+                .unwrap_or_else(|| "this Mac offers no matching power mode".into()),
+        }),
+    }
+}
+
 /// Resolve a profile against a node's capabilities.
 pub fn resolve(profile: Profile, node: &NodeCaps) -> Resolution {
     let mut out = Resolution::default();
 
-    match &node.cpu {
-        Some(cpu) => resolve_cpu(profile, cpu, &mut out),
-        None => out.unsupported.push(Unsupported {
+    match (&node.cpu, &node.system) {
+        (Some(cpu), _) => resolve_cpu(profile, cpu, &mut out),
+        (None, Some(_)) => out.unsupported.push(Unsupported {
+            target: "cpu".into(),
+            setting: "cpufreq".into(),
+            reason: "macOS exposes no CPU frequency control; the system power mode is used instead"
+                .into(),
+        }),
+        (None, None) => out.unsupported.push(Unsupported {
             target: "cpu".into(),
             setting: "cpufreq".into(),
             reason: "no cpufreq on this machine".into(),
         }),
+    }
+
+    if let Some(system) = &node.system {
+        resolve_system(profile, system, &mut out);
     }
 
     for g in &node.gpus {
@@ -301,6 +349,7 @@ pub(crate) mod tests {
         let r = resolve(
             Profile::PowerSaving,
             &NodeCaps {
+                system: None,
                 cpu: Some(acpi_cpu()),
                 gpus: vec![],
             },
@@ -316,6 +365,7 @@ pub(crate) mod tests {
     #[test]
     fn acpi_performance_and_balanced() {
         let node = NodeCaps {
+            system: None,
             cpu: Some(acpi_cpu()),
             gpus: vec![],
         };
@@ -329,6 +379,7 @@ pub(crate) mod tests {
     #[test]
     fn pstate_uses_powersave_with_epp() {
         let node = NodeCaps {
+            system: None,
             cpu: Some(pstate_cpu()),
             gpus: vec![],
         };
@@ -350,6 +401,7 @@ pub(crate) mod tests {
         let r = resolve(
             Profile::Balanced,
             &NodeCaps {
+                system: None,
                 cpu: Some(cpu),
                 gpus: vec![],
             },
@@ -363,6 +415,7 @@ pub(crate) mod tests {
         let r = resolve(
             Profile::Performance,
             &NodeCaps {
+                system: None,
                 cpu: None,
                 gpus: vec![],
             },
@@ -374,6 +427,7 @@ pub(crate) mod tests {
     #[test]
     fn gpu_limits_follow_the_default() {
         let node = NodeCaps {
+            system: None,
             cpu: None,
             gpus: vec![mi350x(0), mi350x(1)],
         };
@@ -390,6 +444,7 @@ pub(crate) mod tests {
         let s = resolve(
             Profile::PowerSaving,
             &NodeCaps {
+                system: None,
                 cpu: None,
                 gpus: vec![g],
             },
@@ -404,6 +459,7 @@ pub(crate) mod tests {
         let r = resolve(
             Profile::Balanced,
             &NodeCaps {
+                system: None,
                 cpu: None,
                 gpus: vec![g],
             },
@@ -419,6 +475,7 @@ pub(crate) mod tests {
         let r = resolve(
             Profile::Balanced,
             &NodeCaps {
+                system: None,
                 cpu: None,
                 gpus: vec![g],
             },

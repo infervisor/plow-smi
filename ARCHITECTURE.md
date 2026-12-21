@@ -59,8 +59,9 @@ crates/plows-gpu/src/
   process.rs         GpuProcessInfo
   loader.rs          GpuManager::discover()
   error.rs
-  backend/           NvidiaBackend, AmdBackend, IntelBackend
-  ffi/               dynlib + NVML / Level Zero ABI
+  backend/           NvidiaBackend, AmdBackend, IntelBackend, AppleBackend, MacGpuBackend, TpuBackend
+  ffi/               dynlib + NVML / Level Zero ABI; macOS IOKit/IOReport/SMC (apple.rs, macos.rs)
+  macos.rs           pure parsing of macOS GPU driver statistics, clients and SMC values
   amdgpu/            amdgpu sysfs + hwmon, KFD topology/process VRAM, DRM fdinfo, pci.ids
   tpu/               TPU chips and generation from PCI sysfs; holders and their libtpu from /proc
 ```
@@ -98,7 +99,8 @@ fake sysfs tree.
 
 - Metrics: `utilization`, memory, temperature, power, fan, clocks
 - Identity: uuid, model, PCI bus id, serial
-- Processes: NVML compute/graphics occupancy; amdgpu KFD + DRM fdinfo
+- Processes: NVML compute/graphics occupancy; amdgpu KFD + DRM fdinfo; macOS GPU
+  driver user clients (GPU time share, no per-process memory: `gpu_memory_bytes` is `Option`)
 - Control (NVIDIA/AMD): power limit, application clocks, perf level, reset
 
 **Unsafe** driver calls stay in `ffi/`; backend thread-safety implementations are documented alongside their handles. Callers use owned Rust types only.
@@ -109,13 +111,20 @@ immutable cached snapshot. Optional `DeviceMetrics::soc` reuses `EngineMetrics`
 for CPU/NPU/tier telemetry; unified RAM is separate from GPU VRAM. Unsupported
 metrics remain absent. See [DESIGN_APPLE_SILICON.md](DESIGN_APPLE_SILICON.md).
 
+**Intel Macs:** `MacGpuBackend` runs the same sampler pattern over the macOS GPU
+driver (`IOAccelerator`) for AMD and Intel GPUs; read-only. Driver statistics on
+any Mac surface as `DeviceMetrics::driver` (`GpuDriverMetrics`).
+
+**macOS control:** `plows-ctl` drives the system power mode through `pmset`
+(`macos.rs`), the one power/performance control macOS exposes.
+
 ## Applications
 
 | App | How it uses `plows-gpu` |
 |-----|----------------------|
 | **plows-exporter** | `collector::gpu::GpuCollector` → `GpuManager` → `GpuSnapshot` → Prometheus |
 | **plows-top** | Same collector via exporter lib; processes from `plows-gpu` |
-| **plows-ctl** | `NvidiaBackend` / `AmdBackend` directly for list/info/set |
+| **plows-ctl** | `NvidiaBackend` / `AmdBackend` directly for list/info/set; macOS GPUs read-only, `pmset` power mode |
 | **plows-cli** | Thin subcommands over exporter / top / ctl |
 
 ## Network collectors (exporter)

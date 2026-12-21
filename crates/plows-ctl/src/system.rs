@@ -1,13 +1,18 @@
-//! The real machine: cpufreq sysfs plus the plows-gpu vendor backends.
+//! The real machine: cpufreq sysfs, the macOS power mode, plus the plows-gpu
+//! vendor backends.
 
 use plows_gpu::{
-    AmdBackend, AppleBackend, GpuBackend, GpuDevice, IntelBackend, NvidiaBackend, PowerLimits,
-    TpuBackend,
+    AmdBackend, AppleBackend, GpuBackend, GpuDevice, IntelBackend, MacGpuBackend, NvidiaBackend,
+    PowerLimits, TpuBackend, Vendor,
 };
 
 use crate::apply::PowerControl;
-use crate::caps::{GpuCaps, NodeCaps};
+use crate::caps::{GpuCaps, NodeCaps, SystemPowerCaps};
 use crate::cpu::CpuFreq;
+use crate::macos::{PmSet, PowerMode};
+
+/// Why GPUs on macOS cannot be controlled.
+const MACOS_READ_ONLY: &str = "macOS exposes no GPU power or clock control";
 
 /// One GPU's place: which backend, and its index there.
 #[derive(Clone, Copy)]
@@ -16,6 +21,8 @@ enum Slot {
     Amd(u32),
     Intel(u32),
     Tpu(u32),
+    /// Intel Mac GPUs: backend position in `mac`, index within it.
+    Mac(usize, u32),
     Apple(u32),
 }
 
@@ -25,6 +32,9 @@ pub struct SystemControl {
     amd: Option<AmdBackend>,
     intel: Option<IntelBackend>,
     apple: Option<AppleBackend>,
+    mac: Vec<MacGpuBackend>,
+    /// The macOS power mode; `None` off macOS (unless `PLOWS_PMSET` is set).
+    pmset: Option<PmSet>,
     /// TPU chips, read-only. Identities only: no live sampler is started.
     tpus: Vec<GpuDevice>,
     /// Cross-vendor index → slot, in `plows-ctl list` order (the order
@@ -40,6 +50,13 @@ impl SystemControl {
         let amd = AmdBackend::try_load().ok();
         let intel = IntelBackend::try_load().ok();
         let apple = AppleBackend::try_load().ok();
+        let mac: Vec<MacGpuBackend> = [Vendor::Amd, Vendor::Intel]
+            .into_iter()
+            .filter_map(|v| MacGpuBackend::try_load(v).ok())
+            .collect();
+        let pmset = (cfg!(target_os = "macos")
+            || std::env::var_os(crate::macos::PMSET_ENV).is_some())
+        .then(PmSet::system);
         let tpus = TpuBackend::discover_devices().unwrap_or_default();
         let mut slots = Vec::new();
         if let Some(b) = &nvidia {
@@ -52,6 +69,9 @@ impl SystemControl {
             slots.extend((0..b.device_count() as u32).map(Slot::Intel));
         }
         slots.extend((0..tpus.len() as u32).map(Slot::Tpu));
+        for (b, backend) in mac.iter().enumerate() {
+            slots.extend((0..backend.device_count() as u32).map(|i| Slot::Mac(b, i)));
+        }
         if let Some(b) = &apple {
             slots.extend((0..b.device_count() as u32).map(Slot::Apple));
         }
@@ -61,16 +81,40 @@ impl SystemControl {
             amd,
             intel,
             apple,
+            mac,
+            pmset,
             tpus,
             slots,
         }
+    }
+
+    fn system_power(&self) -> Option<SystemPowerCaps> {
+        let pmset = self.pmset.as_ref()?;
+        let mut caps = SystemPowerCaps {
+            mechanism: "pmset".into(),
+            ..Default::default()
+        };
+        match pmset.read() {
+            Ok(Some(state)) => {
+                caps.power_mode = state.current.map(|m| m.as_str().to_string());
+                caps.power_modes = state
+                    .supported
+                    .iter()
+                    .map(|m| m.as_str().to_string())
+                    .collect();
+                caps.settable = true;
+            }
+            Ok(None) => caps.error = Some("this Mac has no power mode setting".into()),
+            Err(e) => caps.error = Some(e),
+        }
+        Some(caps)
     }
 
     fn limits(&self, slot: Slot) -> PowerLimits {
         match slot {
             Slot::Nvidia(i) => self.nvidia.as_ref().and_then(|b| b.power_limits(i).ok()),
             Slot::Amd(i) => self.amd.as_ref().and_then(|b| b.power_limits(i).ok()),
-            Slot::Intel(_) | Slot::Tpu(_) | Slot::Apple(_) => None,
+            Slot::Intel(_) | Slot::Tpu(_) | Slot::Mac(..) | Slot::Apple(_) => None,
         }
         .unwrap_or_default()
     }
@@ -93,6 +137,7 @@ impl SystemControl {
             Slot::Apple(_) => {
                 Err("Apple Silicon is read-only; power and clock control are unsupported".into())
             }
+            Slot::Mac(..) => Err(MACOS_READ_ONLY.into()),
         }
     }
 
@@ -166,12 +211,28 @@ impl SystemControl {
                     "apple",
                     i,
                     b.devices().into_iter().nth(i as usize),
-                    None,
+                    b.driver_version(),
                     None,
                     vec![],
                     None,
                 )
             }
+            Slot::Mac(b, i) => {
+                let b = &self.mac[b];
+                (
+                    b.vendor().as_str(),
+                    i,
+                    b.devices().into_iter().nth(i as usize),
+                    b.driver_version(),
+                    None,
+                    vec![],
+                    None,
+                )
+            }
+        };
+        let read_only = match slot {
+            Slot::Apple(_) | Slot::Mac(..) => MACOS_READ_ONLY,
+            _ => "power limit control unavailable (read-only probe)",
         };
         let dev = dev.unwrap_or_else(|| {
             plows_gpu::GpuDevice::new(
@@ -192,8 +253,7 @@ impl SystemControl {
             driver_version: driver,
             power_limit_mw: limits.into(),
             power_limit_settable: settable,
-            power_limit_error: (!settable)
-                .then(|| "power limit control unavailable (read-only probe)".into()),
+            power_limit_error: (!settable).then(|| read_only.into()),
             persistence_mode: persistence,
             perf_levels: perf_levels.into_iter().map(str::to_string).collect(),
             perf_level: perf_level.map(str::to_string),
@@ -212,6 +272,7 @@ impl PowerControl for SystemControl {
         NodeCaps {
             cpu: self.cpu.read(),
             gpus,
+            system: self.system_power(),
         }
     }
 
@@ -225,6 +286,16 @@ impl PowerControl for SystemControl {
 
     fn set_cpu_epp(&mut self, epp: &str) -> Result<(), String> {
         self.cpu.set_epp(epp).map_err(|e| e.to_string())
+    }
+
+    fn set_system_power_mode(&mut self, mode: &str) -> Result<(), String> {
+        let pmset = self
+            .pmset
+            .as_ref()
+            .ok_or("no system power mode control on this OS")?;
+        let mode = PowerMode::parse(mode).ok_or_else(|| format!("unknown power mode {mode}"))?;
+        let state = pmset.read()?.ok_or("this Mac has no power mode setting")?;
+        pmset.set(state.mechanism, mode)
     }
 
     fn set_gpu_power_limit_mw(&mut self, index: u32, mw: u64) -> Result<(), String> {

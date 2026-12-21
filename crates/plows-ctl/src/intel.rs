@@ -16,6 +16,9 @@ fn init_backend() -> Result<IntelBackend> {
 }
 
 pub fn list_gpus(format: &OutputFormat) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return crate::macgpu::list_gpus(plows_gpu::Vendor::Intel, format);
+    }
     let mut backend = init_backend()?;
     backend.refresh();
     let count = backend.device_count() as u32;
@@ -74,6 +77,9 @@ pub fn list_gpus(format: &OutputFormat) -> Result<()> {
 }
 
 pub fn gpu_info(index: u32, format: &OutputFormat) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return crate::macgpu::gpu_info(plows_gpu::Vendor::Intel, index, format);
+    }
     let mut backend = init_backend()?;
     backend.refresh();
     if index as usize >= backend.device_count() {

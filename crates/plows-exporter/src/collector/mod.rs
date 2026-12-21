@@ -54,6 +54,8 @@ pub struct GpuSnapshot {
     pub fan_speed: Option<u32>,
     /// Optional CPU/NPU/shared-memory telemetry; never treated as dedicated VRAM.
     pub soc: Option<plows_gpu::SocMetrics>,
+    /// Extra counters the GPU driver publishes itself (macOS).
+    pub driver: Option<plows_gpu::GpuDriverMetrics>,
     /// Why some live values are missing, when the backend knows (for example
     /// a TPU with no workload running).
     pub notice: Option<String>,
@@ -89,6 +91,7 @@ impl GpuSnapshot {
             temperature_celsius: None,
             fan_speed: None,
             soc: None,
+            driver: None,
             notice: None,
             state: None,
         }

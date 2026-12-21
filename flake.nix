@@ -153,6 +153,9 @@
 
         checks = binPackages // {
           release-ci = releaseTools.check;
+          # The nix-darwin module evaluates and builds the daemon definition
+          # (launchd is stubbed, so this runs on every platform).
+          darwin-module = import ./nix/test-darwin-module.nix { inherit self pkgs; };
           workspace-build-and-test = workspace;
           release-tooling = pkgs.runCommand "plow-smi-release-tooling-tests"
             { nativeBuildInputs = [ pkgs.python3 ]; }
@@ -177,6 +180,10 @@
     ) // {
       nixosModules.default = import ./nix/module.nix self;
       nixosModules.plow-smi-exporter = self.nixosModules.default;
+
+      # nix-darwin: plows-exporter as a launchd daemon.
+      darwinModules.default = import ./nix/darwin-module.nix self;
+      darwinModules.plow-smi-exporter = self.darwinModules.default;
 
       overlays.default = final: prev: {
         inherit (self.packages.${final.system})

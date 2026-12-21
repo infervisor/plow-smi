@@ -121,6 +121,22 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(binary_calls[-1][:4], ("codesign", "--force", "--sign", "-"))
                 self.assertTrue(any(c[:2] == ("install_name_tool", "-delete_rpath") for c in binary_calls))
 
+    def test_darwin_archives_ship_the_launchd_daemon(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "release"
+            root.mkdir()
+            source = Path(__file__).resolve().parents[1]
+            packaging.add_launchd(source, root)
+            plist = root / "launchd" / packaging.LAUNCHD_PLIST
+            text = plist.read_text()
+            self.assertIn("<string>com.infervisor.plow-smi-exporter</string>", text)
+            self.assertIn("<string>/usr/local/bin/plows-exporter</string>", text)
+            self.assertEqual(plist.stat().st_mode & 0o777, 0o644)
+            import plistlib
+            parsed = plistlib.loads(plist.read_bytes())
+            self.assertEqual(parsed["Label"], "com.infervisor.plow-smi-exporter")
+            self.assertTrue(parsed["KeepAlive"])
+
     def test_darwin_rejects_other_non_system_libraries(self):
         with tempfile.TemporaryDirectory() as temp:
             temp = Path(temp)

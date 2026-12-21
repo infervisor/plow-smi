@@ -49,7 +49,7 @@ class NvmlControlTests(unittest.TestCase):
     def test_capabilities_and_dry_run_never_write(self):
         caps = self.run_ctl('capabilities', '--format', 'json')
         self.assertEqual(caps.returncode, 0, caps.stderr)
-        self.assertEqual(json.loads(caps.stdout)['contract_version'], 2)
+        self.assertEqual(json.loads(caps.stdout)['contract_version'], 3)
         self.assertTrue(json.loads(caps.stdout)['gpus'][0]['power_limit_settable'])
         self.assertFalse(self.marker.exists())
         result = self.run_ctl('apply', '--dry-run', '--format', 'json',

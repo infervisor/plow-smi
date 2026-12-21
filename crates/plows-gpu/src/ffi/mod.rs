@@ -21,4 +21,6 @@ pub mod levelzero;
     target_endian = "little"
 ))]
 pub mod libtpu;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 pub mod nvml;
