@@ -282,14 +282,15 @@ pub fn set_power_limit(index: u32, watts: u32, format: &OutputFormat) -> Result<
         .checked_mul(1000)
         .filter(|v| *v > 0)
         .ok_or_else(|| anyhow::anyhow!("power limit must be 1..=4294967 watts"))?;
-    if let Ok((min, max)) = backend.power_limit_constraints(index) {
-        if milliwatts < min || milliwatts > max {
-            bail!(
-                "Power limit {watts}W out of range. Valid: {} - {} W",
-                min / 1000,
-                max / 1000
-            );
-        }
+    let (min, max) = backend
+        .power_limit_constraints(index)
+        .context("Could not determine power limit range")?;
+    if milliwatts < min || milliwatts > max {
+        bail!(
+            "Power limit {watts}W out of range. Valid: {} - {} W",
+            min / 1000,
+            max / 1000
+        );
     }
     let before = current_watts(&backend, index);
     backend

@@ -121,6 +121,7 @@ jobs:
       contents: write
     env:
       NEXT: ${{ needs.version.outputs.next }}
+      HAS_PDIST_CREDENTIALS: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.CLOUDFLARE_R2_BUCKET != '' && secrets.CLOUDFLARE_R2_ACCESS_KEY_ID != '' && secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -148,7 +149,11 @@ jobs:
         run: nix run .#publish-github -- artifacts "$NEXT"
       # The same archives, under v1/plow-smi/<version>/<triple>/ on pdist.
       # Version directories are create-only, so a re-run adopts what is there.
+      - name: Skip registry publish
+        if: env.HAS_PDIST_CREDENTIALS != 'true'
+        run: echo "::notice::Cloudflare R2 secrets are not configured; skipping pdist registry publish."
       - name: Publish to the registry
+        if: env.HAS_PDIST_CREDENTIALS == 'true'
         env:
           COMMIT: ${{ steps.tag.outputs.commit }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

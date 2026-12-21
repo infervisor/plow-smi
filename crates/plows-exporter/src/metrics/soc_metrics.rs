@@ -4,7 +4,6 @@ use super::registry::REGISTRY;
 use once_cell::sync::Lazy;
 use plows_gpu::{EngineMetrics, SocMetrics};
 use prometheus::{GaugeVec, Opts};
-use std::sync::Mutex;
 
 const LABELS: &[&str] = &["gpu_index", "vendor", "hostname", "brand", "uuid"];
 
@@ -125,7 +124,7 @@ impl SocGauges {
             ),
         }
     }
-    fn remove(&self, labels: &[&str], soc: &SocMetrics) {
+    fn remove(&self, labels: &[&str], old: &SocChildren) {
         self.cpu.remove(labels);
         self.npu.remove(labels);
         for metric in [
@@ -136,18 +135,13 @@ impl SocGauges {
         ] {
             let _ = metric.remove_label_values(labels);
         }
-        self.remove_children(labels, soc, None);
+        self.remove_children(labels, old, None);
     }
-    fn remove_children(&self, labels: &[&str], old: &SocMetrics, new: Option<&SocMetrics>) {
-        for cluster in &old.cpu_clusters {
-            if new.is_none_or(|s| !s.cpu_clusters.iter().any(|c| c.name == cluster.name)) {
+    fn remove_children(&self, labels: &[&str], old: &SocChildren, new: Option<&SocMetrics>) {
+        for cluster in &old.clusters {
+            if new.is_none_or(|s| !s.cpu_clusters.iter().any(|c| c.name == *cluster)) {
                 let labels = [
-                    labels[0],
-                    labels[1],
-                    labels[2],
-                    labels[3],
-                    labels[4],
-                    &cluster.name,
+                    labels[0], labels[1], labels[2], labels[3], labels[4], cluster,
                 ];
                 self.clusters.remove(&labels);
             }
@@ -156,15 +150,10 @@ impl SocGauges {
             if new.is_none_or(|s| {
                 !s.temperatures
                     .iter()
-                    .any(|t| t.name == sensor.name && t.celsius.is_finite())
+                    .any(|t| t.name == *sensor && t.celsius.is_finite())
             }) {
                 let labels = [
-                    labels[0],
-                    labels[1],
-                    labels[2],
-                    labels[3],
-                    labels[4],
-                    &sensor.name,
+                    labels[0], labels[1], labels[2], labels[3], labels[4], sensor,
                 ];
                 let _ = self.temperatures.remove_label_values(&labels);
             }
@@ -214,97 +203,154 @@ impl SocGauges {
     }
 }
 static SOC_METRICS: Lazy<SocGauges> = Lazy::new(SocGauges::new);
-static PREVIOUS: Mutex<Vec<crate::collector::GpuSnapshot>> = Mutex::new(Vec::new());
 
-/// Publish complete optional SoC snapshots; remove samples that became unavailable.
-pub fn update_soc_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
-    let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
-    for old in previous.iter() {
-        let index = old.index.to_string();
-        let labels = [&*index, old.vendor, &old.hostname, &old.brand, &old.uuid];
-        let new = snapshots
-            .iter()
-            .find(|s| {
-                s.index == old.index
-                    && s.vendor == old.vendor
-                    && s.hostname == old.hostname
-                    && s.brand == old.brand
-                    && s.uuid == old.uuid
-            })
-            .and_then(|s| s.soc.as_ref());
-        if let Some(soc) = &old.soc {
-            if new.is_none() {
-                SOC_METRICS.remove(&labels, soc);
-            } else {
-                SOC_METRICS.remove_children(&labels, soc, new);
-            }
+/// Names of a device's SoC child series, kept to remove ones that disappear.
+#[derive(Default)]
+pub(super) struct SocChildren {
+    clusters: Vec<String>,
+    temperatures: Vec<String>,
+}
+impl SocChildren {
+    pub(super) fn of(soc: &SocMetrics) -> Self {
+        Self {
+            clusters: soc.cpu_clusters.iter().map(|c| c.name.clone()).collect(),
+            temperatures: soc.temperatures.iter().map(|t| t.name.clone()).collect(),
         }
     }
-    for snap in snapshots.iter().filter(|s| s.vendor == "apple") {
-        if let Some(soc) = &snap.soc {
-            let index = snap.index.to_string();
-            SOC_METRICS.update(
-                &[&index, snap.vendor, &snap.hostname, &snap.brand, &snap.uuid],
-                soc,
-            );
-        }
-    }
-    previous.clear();
-    previous.extend(
-        snapshots
-            .iter()
-            .filter(|s| s.vendor == "apple" && s.soc.is_some())
-            .cloned(),
-    );
+}
+
+pub(super) fn update_soc(labels: &[&str], soc: &SocMetrics) {
+    SOC_METRICS.update(labels, soc);
+}
+
+pub(super) fn prune_soc(labels: &[&str], old: &SocChildren, new: &SocMetrics) {
+    SOC_METRICS.remove_children(labels, old, Some(new));
+}
+
+pub(super) fn remove_soc(labels: &[&str], old: &SocChildren) {
+    SOC_METRICS.remove(labels, old);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn optional_metrics_preserve_fractional_values_and_remove_stale_series() {
-        let mut snap = crate::collector::GpuSnapshot::new(
+    use plows_gpu::{CpuClusterMetrics, TemperatureSensor};
+
+    fn label<'a>(family: &'a prometheus::proto::MetricFamily, name: &str) -> Vec<&'a str> {
+        family
+            .get_metric()
+            .iter()
+            .map(|m| {
+                m.get_label()
+                    .iter()
+                    .find(|l| l.name() == name)
+                    .unwrap()
+                    .value()
+            })
+            .collect()
+    }
+
+    fn snapshot() -> crate::collector::GpuSnapshot {
+        crate::collector::GpuSnapshot::new(
             0,
             "apple",
             "test".into(),
             "Apple test".into(),
             "test-soc".into(),
-        );
+        )
+    }
+
+    #[test]
+    fn optional_metrics_preserve_fractional_values_and_remove_stale_series() {
+        let mut snap = snapshot();
+        snap.gpu_utilization_percent = Some(42);
         snap.soc = Some(SocMetrics {
             npu: EngineMetrics {
                 power_watts: Some(0.125),
                 ..Default::default()
             },
+            cpu_clusters: vec![
+                CpuClusterMetrics {
+                    name: "Efficiency".into(),
+                    metrics: EngineMetrics {
+                        cores: Some(4),
+                        ..Default::default()
+                    },
+                },
+                CpuClusterMetrics {
+                    name: "Performance".into(),
+                    metrics: EngineMetrics {
+                        cores: Some(8),
+                        ..Default::default()
+                    },
+                },
+            ],
+            temperatures: vec![
+                TemperatureSensor {
+                    name: "cpu".into(),
+                    celsius: 50.0,
+                },
+                TemperatureSensor {
+                    name: "gpu".into(),
+                    celsius: 40.0,
+                },
+            ],
             ..Default::default()
         });
-        update_soc_metrics(&[snap]);
+        crate::metrics::gpu_metrics::update_gpu_metrics(&[snap]);
         let families = REGISTRY.gather();
-        let npu = families
-            .iter()
-            .find(|f| f.name() == "apple_npu_power_watts")
-            .unwrap();
+        let family = |name: &str| families.iter().find(|f| f.name() == name).unwrap();
+        let npu = family("apple_npu_power_watts");
         assert_eq!(npu.get_metric()[0].get_gauge().get_value(), 0.125);
         assert!(!families
             .iter()
             .any(|f| f.name() == "apple_npu_utilization_percent"));
-        // Missing fields on a still-present device must remove the previous value.
-        let mut missing = crate::collector::GpuSnapshot::new(
-            0,
-            "apple",
-            "test".into(),
-            "Apple test".into(),
-            "test-soc".into(),
+        assert_eq!(
+            label(family("apple_cpu_cluster_cores_total"), "cluster"),
+            ["Efficiency", "Performance"]
         );
-        missing.soc = Some(SocMetrics::default());
-        update_soc_metrics(&[missing]);
-        assert!(!REGISTRY
-            .gather()
-            .iter()
-            .any(|f| f.name() == "apple_npu_power_watts"));
-        update_soc_metrics(&[]);
-        assert!(!REGISTRY
-            .gather()
-            .iter()
-            .any(|f| f.name() == "apple_npu_power_watts"));
+        assert_eq!(
+            label(family("apple_temperature_celsius"), "sensor"),
+            ["cpu", "gpu"]
+        );
+        // Missing fields on a still-present device must remove the previous value.
+        let mut missing = snapshot();
+        missing.soc = Some(SocMetrics {
+            cpu_clusters: vec![CpuClusterMetrics {
+                name: "Performance".into(),
+                metrics: EngineMetrics {
+                    cores: Some(8),
+                    ..Default::default()
+                },
+            }],
+            temperatures: vec![TemperatureSensor {
+                name: "cpu".into(),
+                celsius: 50.0,
+            }],
+            ..Default::default()
+        });
+        crate::metrics::gpu_metrics::update_gpu_metrics(&[missing]);
+        let families = REGISTRY.gather();
+        let family = |name: &str| families.iter().find(|f| f.name() == name).unwrap();
+        assert!(!families.iter().any(|f| f.name() == "apple_npu_power_watts"));
+        assert_eq!(
+            label(family("apple_cpu_cluster_cores_total"), "cluster"),
+            ["Performance"]
+        );
+        assert_eq!(
+            label(family("apple_temperature_celsius"), "sensor"),
+            ["cpu"]
+        );
+        // Removing the whole device drops its base GPU and remaining SoC series.
+        crate::metrics::gpu_metrics::update_gpu_metrics(&[]);
+        let families = REGISTRY.gather();
+        for name in [
+            "apple_npu_power_watts",
+            "apple_cpu_cluster_cores_total",
+            "apple_temperature_celsius",
+            "gpu_utilization_percent",
+        ] {
+            assert!(!families.iter().any(|f| f.name() == name), "{name}");
+        }
     }
 }

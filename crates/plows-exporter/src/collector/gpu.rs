@@ -72,28 +72,6 @@ impl GpuCollector {
         }
     }
 
-    /// Convenience: collect every vendor that `plows-gpu` can load.
-    pub fn all_vendors() -> Self {
-        Self::new(VendorFilter::all())
-    }
-
-    /// Device count after successful init.
-    pub fn device_count(&self) -> u32 {
-        self.device_count as u32
-    }
-
-    /// NVIDIA driver version when an NVIDIA backend is present.
-    pub fn driver_version(&self) -> Option<String> {
-        let mgr = self.manager.as_ref()?.lock().ok()?;
-        mgr.driver_version()
-    }
-
-    /// CUDA version when NVIDIA exposes it.
-    pub fn cuda_version(&self) -> Option<String> {
-        let mgr = self.manager.as_ref()?.lock().ok()?;
-        mgr.cuda_version()
-    }
-
     /// Driver or runtime-library version per vendor that reports one, e.g.
     /// `("nvidia", "550.54")` or `("google", "0.0.17")` for libtpu. Values can
     /// appear after startup (libtpu loads once a workload runs).

@@ -30,7 +30,7 @@ sysinfo = { workspace = true }
 anyhow = { workspace = true }
 
 # Time formatting
-chrono = "0.4"
+time = { version = "0.3", features = ["local-offset"] }
 
 [[bin]]
 name = "plows-top"

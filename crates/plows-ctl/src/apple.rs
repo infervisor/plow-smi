@@ -13,9 +13,7 @@ pub fn gpu_info(index: u32, format: &OutputFormat) -> Result<()> {
         bail!("Apple Silicon device {index} not found (only SoC index 0 is supported)");
     }
     let mut backend = AppleBackend::try_load()?;
-    // One-shot inspection waits for the initial delta; continuous consumers never wait.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    backend.refresh();
+    backend.wait_ready(std::time::Duration::from_secs(15));
     let device = backend.devices().remove(0);
     let m = backend.snapshot(0).unwrap_or_default();
     let soc = m.soc.unwrap_or_default();

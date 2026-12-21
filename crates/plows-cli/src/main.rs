@@ -5,11 +5,11 @@
 //!   plow-smi top      — Interactive TUI GPU monitor
 //!   plow-smi ctl      — GPU power & clock control (NVIDIA + AMD)
 
-mod cmd_ctl;
 mod cmd_export;
 
+use std::ffi::OsString;
+
 use clap::{Parser, Subcommand};
-use plows_ctl::{OutputFormat, PerfLevel};
 
 #[derive(Parser)]
 #[command(
@@ -39,195 +39,42 @@ enum Commands {
 
     /// GPU power & clock control
     #[command(subcommand)]
-    Ctl(CtlCommands),
+    Ctl(plows_ctl::cli::Commands),
 }
 
-// ─── Ctl command structure (vendor-based) ────────────────────────────────────
+/// Rewrite legacy flat `plow-smi ctl nvidia-list` spellings to the canonical
+/// `nvidia list` tree shared with `plows-ctl`.
+fn canonicalize_ctl_args(args: &mut Vec<OsString>) {
+    if args.get(1).and_then(|a| a.to_str()) != Some("ctl") {
+        return;
+    }
+    let Some(name) = args.get(2).and_then(|a| a.to_str()) else {
+        return;
+    };
+    let Some((vendor, rest)) = ["nvidia", "amd", "apple", "intel"]
+        .into_iter()
+        .find_map(|v| Some((v, name.strip_prefix(v)?.strip_prefix('-')?)))
+        .filter(|(_, rest)| !rest.is_empty())
+    else {
+        return;
+    };
+    let rest = rest.to_owned();
+    args[2] = vendor.into();
+    args.insert(3, rest.into());
+}
 
-#[derive(Subcommand)]
-pub enum CtlCommands {
-    /// Read control capabilities and resolved power profiles
-    Capabilities {
-        #[arg(long, default_value = "json")]
-        format: OutputFormat,
-    },
-    /// Apply a profile or settings from JSON on stdin
-    Apply {
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, default_value = "json")]
-        format: OutputFormat,
-    },
-    /// CPU frequency controls
-    #[command(subcommand)]
-    Cpu(plows_ctl::cli::CpuCommands),
-    /// List Apple Silicon devices (read-only)
-    AppleList {
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-    /// Show Apple Silicon GPU/CPU/NPU telemetry (read-only)
-    AppleInfo {
-        #[arg(default_value_t = 0)]
-        gpu: u32,
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-    /// List every GPU (NVIDIA + AMD + Intel)
-    #[command(name = "list")]
-    List {
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    // ── NVIDIA ──────────────────────────────────────────────────────────────
-    /// List all detected NVIDIA GPUs
-    #[command(name = "nvidia-list")]
-    NvidiaList {
-        /// Output format
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    /// Show detailed info for a specific NVIDIA GPU
-    #[command(name = "nvidia-info")]
-    NvidiaInfo {
-        /// GPU index (0-based)
-        gpu: u32,
-        /// Output format
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    /// Set NVIDIA application clock speeds
-    #[command(name = "nvidia-set-clocks")]
-    NvidiaSetClocks {
-        /// GPU index (0-based), or use --all
-        gpu: Option<u32>,
-        /// Target memory clock (MHz)
-        #[arg(long)]
-        mem: u32,
-        /// Target graphics/core clock (MHz)
-        #[arg(long)]
-        graphics: u32,
-        /// Apply to all GPUs
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Set NVIDIA power limit (watts)
-    #[command(name = "nvidia-set-power-limit")]
-    NvidiaSetPowerLimit {
-        /// GPU index (0-based)
-        gpu: u32,
-        /// Power limit in watts
-        #[arg(long)]
-        watts: u32,
-    },
-
-    /// Set NVIDIA performance level
-    #[command(name = "nvidia-set-perf")]
-    NvidiaSetPerf {
-        /// GPU index (0-based), or use --all
-        gpu: Option<u32>,
-        /// Performance level: auto, low, high
-        #[arg(long)]
-        level: PerfLevel,
-        /// Apply to all GPUs
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Reset NVIDIA clocks to default
-    #[command(name = "nvidia-reset")]
-    NvidiaReset {
-        /// GPU index (0-based)
-        gpu: Option<u32>,
-        /// Reset all GPUs
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Show NVIDIA supported clock speeds for a GPU
-    #[command(name = "nvidia-supported-clocks")]
-    NvidiaSupportedClocks {
-        /// GPU index (0-based)
-        gpu: u32,
-        /// Output format
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    // ── AMD ─────────────────────────────────────────────────────────────────
-    /// List all detected AMD GPUs
-    #[command(name = "amd-list")]
-    AmdList {
-        /// Output format
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    /// Show detailed info for a specific AMD GPU
-    #[command(name = "amd-info")]
-    AmdInfo {
-        /// GPU index (0-based)
-        gpu: u32,
-        /// Output format
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    /// Set AMD power limit (watts)
-    #[command(name = "amd-set-power-limit")]
-    AmdSetPowerLimit {
-        /// GPU index (0-based)
-        gpu: u32,
-        /// Power limit in watts
-        #[arg(long)]
-        watts: u32,
-    },
-
-    /// Set AMD performance level
-    #[command(name = "amd-set-perf")]
-    AmdSetPerf {
-        /// GPU index (0-based), or use --all
-        gpu: Option<u32>,
-        /// Performance level: auto, low, high
-        #[arg(long)]
-        level: PerfLevel,
-        /// Apply to all GPUs
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Reset AMD GPU to default settings
-    #[command(name = "amd-reset")]
-    AmdReset {
-        /// GPU index (0-based)
-        gpu: Option<u32>,
-        /// Reset all GPUs
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// List all detected Intel GPUs
-    #[command(name = "intel-list")]
-    IntelList {
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
-
-    /// Show detailed info for a specific Intel GPU
-    #[command(name = "intel-info")]
-    IntelInfo {
-        gpu: u32,
-        #[arg(long, default_value = "text")]
-        format: OutputFormat,
-    },
+fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    canonicalize_ctl_args(&mut args);
+    Cli::try_parse_from(args)
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let command = cli.command.unwrap_or(Commands::Top);
     let log_level = match &command {
         Commands::Export(config) => config.log_level.as_str(),
@@ -246,35 +93,72 @@ fn main() -> anyhow::Result<()> {
 
         Commands::Top => plows_top::run().map_err(|e| anyhow::anyhow!("{e}")),
 
-        Commands::Ctl(ctl) => cmd_ctl::run(ctl),
+        Commands::Ctl(ctl) => plows_ctl::cli::run_command(ctl),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+    use plows_ctl::cli::{Commands as CtlCommands, NvidiaCommands};
+    use plows_ctl::OutputFormat;
+
     #[test]
     fn unified_cli_exposes_export_and_control_features() {
         Cli::command().debug_assert();
-        assert!(Cli::try_parse_from(["plow-smi", "export", "--interval", "0"]).is_err());
+        assert!(parse_cli(["plow-smi", "export", "--interval", "0"]).is_err());
         for args in [
             vec!["plow-smi", "ctl", "capabilities"],
             vec!["plow-smi", "ctl", "apply", "--dry-run"],
             vec!["plow-smi", "ctl", "cpu", "info"],
         ] {
-            assert!(Cli::try_parse_from(args).is_ok());
+            assert!(parse_cli(args).is_ok());
+        }
+    }
+
+    #[test]
+    fn flat_ctl_names_accept_format_flags() {
+        let cli = parse_cli([
+            "plow-smi",
+            "ctl",
+            "nvidia-set-power-limit",
+            "0",
+            "--watts",
+            "250",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Ctl(CtlCommands::Nvidia(
+                NvidiaCommands::SetPowerLimit {
+                    gpu: 0,
+                    watts: 250,
+                    format: OutputFormat::Json,
+                }
+            )))
+        ));
+        for args in [
+            vec!["plow-smi", "ctl", "nvidia-list", "--format", "json"],
+            vec!["plow-smi", "ctl", "amd-info", "0", "--format", "json"],
+            vec!["plow-smi", "ctl", "apple-info", "--format", "json"],
+            vec!["plow-smi", "ctl", "intel-list", "--format", "json"],
+            vec!["plow-smi", "ctl", "nvidia", "list", "--format", "json"],
+        ] {
+            assert!(parse_cli(args).is_ok());
         }
     }
 
     #[test]
     fn no_subcommand_opens_top_and_help_still_works() {
-        assert!(Cli::try_parse_from(["plow-smi"]).unwrap().command.is_none());
+        assert!(parse_cli(["plow-smi"]).unwrap().command.is_none());
         assert!(matches!(
-            Cli::try_parse_from(["plow-smi", "top"]).unwrap().command,
+            parse_cli(["plow-smi", "top"]).unwrap().command,
             Some(Commands::Top)
         ));
-        let help = Cli::try_parse_from(["plow-smi", "--help"]).err().unwrap();
+        let help = parse_cli(["plow-smi", "--help"]).err().unwrap();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
     }
-    use clap::CommandFactory;
 }

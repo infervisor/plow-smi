@@ -173,17 +173,21 @@ fn current_watts(backend: &AmdBackend, index: u32) -> Option<serde_json::Value> 
 
 fn power_limit_outcome(backend: &AmdBackend, index: u32, watts: u32) -> Result<Outcome> {
     check_index(backend, index)?;
-    let limits = backend.power_limits(index).unwrap_or_default();
+    let limits = backend.power_limits(index)?;
+    let min = limits.min_mw.ok_or_else(|| {
+        anyhow::anyhow!("Could not determine the minimum power limit for AMD GPU {index}")
+    })?;
+    let max = limits.max_mw.ok_or_else(|| {
+        anyhow::anyhow!("Could not determine the maximum power limit for AMD GPU {index}")
+    })?;
     let milliwatts = watts as u64 * 1000;
     // A zero cap is never meaningful; outside min/max the driver would refuse.
-    let lo = limits.min_mw.unwrap_or(0).max(1);
-    if milliwatts < lo || limits.max_mw.is_some_and(|hi| milliwatts > hi) {
+    let lo = min.max(1);
+    if milliwatts < lo || milliwatts > max {
         bail!(
             "Power limit {watts}W out of range. Valid: {} - {} W",
             lo.div_ceil(1000),
-            limits
-                .max_mw
-                .map_or("?".to_string(), |m| (m / 1000).to_string())
+            max / 1000
         );
     }
     let before = current_watts(backend, index);

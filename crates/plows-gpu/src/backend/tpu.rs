@@ -99,6 +99,8 @@ struct Sample {
     held: Vec<bool>,
     status: Status,
     libtpu_version: Option<String>,
+    /// Holders from the same `/proc` scan, reused by process listing.
+    holders: Vec<Holder>,
 }
 
 type Published = Arc<Mutex<Option<(Instant, Arc<Sample>)>>>;
@@ -360,7 +362,20 @@ impl GpuBackend for TpuBackend {
     /// Processes holding a chip's device node open. Per-process HBM is not
     /// published, so memory is 0 (unknown).
     fn collect_processes(&self) -> Vec<GpuProcessInfo> {
-        tpu::holders(&self.root, &self.chips)
+        let sampled = self.latest.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|(at, _)| at.elapsed() < STALE_AFTER)
+                .map(|(_, sample)| sample.holders.clone())
+        });
+        // Without a sampler (other platforms) there is no sample to reuse.
+        let holders = sampled.unwrap_or_else(|| {
+            if self.sampler.is_none() {
+                tpu::holders(&self.root, &self.chips)
+            } else {
+                Vec::new()
+            }
+        });
+        holders
             .into_iter()
             .flat_map(|h| {
                 h.chips.into_iter().map(move |chip| GpuProcessInfo {
@@ -462,12 +477,17 @@ impl SamplerState {
 
     fn sample(&mut self) -> Sample {
         let n = self.chips.len();
-        let scan = tpu::scan_holders(&self.root, &self.chips);
         let in_use: Vec<Option<bool>> = self
             .chips
             .iter()
             .map(|c| tpu::in_use(&self.root, c))
             .collect();
+        // Only chips sysfs cannot vouch for depend on the /proc scan.
+        let scan = if in_use.iter().all(|state| *state == Some(false)) {
+            tpu::HolderScan::default()
+        } else {
+            tpu::scan_holders(&self.root, &self.chips)
+        };
         let mut sample = Sample {
             chips: vec![ChipSample::default(); n],
             held: (0..n)
@@ -477,8 +497,8 @@ impl SamplerState {
                 .collect(),
             status: Status::Starting,
             libtpu_version: None,
+            holders: scan.holders.clone(),
         };
-        // Only chips sysfs cannot vouch for (v2-v4) depend on the /proc scan.
         let uncertain = scan.unreadable > 0 && in_use.contains(&None);
         // An explicit library lets an unprivileged user read another user's
         // workload on chips sysfs cannot vouch for.
@@ -839,6 +859,7 @@ mod tests {
                     held,
                     status,
                     libtpu_version: None,
+                    holders: Vec::new(),
                 }),
                 latest: Arc::new(Mutex::new(None)),
                 sampler: None,
@@ -929,6 +950,23 @@ mod tests {
         target_endian = "little"
     ))]
     #[test]
+    fn idle_sysfs_chips_skip_the_proc_scan() {
+        let host = FakeHost::new("tpu-idle");
+        tpu(&host, "0000:00:05.0", "0x006f", Node::Vfio(2));
+        host.symlink("proc/4242/fd/9", "/dev/vfio/2");
+        let mut b = TpuBackend::with_root(host.root.clone()).unwrap();
+        b.wait_ready(Duration::from_secs(15));
+        assert!(b.telemetry_notice(0).unwrap().starts_with("idle"));
+        assert!(b.collect_processes().is_empty());
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
+    #[test]
     fn a_chip_in_use_by_an_invisible_process_is_not_idle() {
         let host = FakeHost::new("tpu-in-use");
         tpu(&host, "0000:00:05.0", "0x006f", Node::Vfio(2));
@@ -957,6 +995,7 @@ mod tests {
         let host = FakeHost::new("tpu-backend");
         tpu(&host, "0000:00:05.0", "0x006f", Node::Vfio(2));
         tpu(&host, "0000:00:06.0", "0x0063", Node::Vfio(3));
+        host.write("sys/bus/pci/devices/0000:00:06.0/enable", "1\n");
         host.symlink("proc/4242/fd/9", "/dev/vfio/3");
 
         let mut b = TpuBackend::with_root(host.root.clone()).unwrap();
