@@ -1,0 +1,8 @@
+# `cargo audit --deny warnings` (release CI) reads this.
+[advisories]
+ignore = [
+    # chrono is unmaintained (an informational advisory, not a vulnerability).
+    # plows-top uses it once, to show the local time in its header; replacing
+    # it means hand-written localtime_r FFI for that one clock.
+    "RUSTSEC-2026-0543",
+]
