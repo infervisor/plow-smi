@@ -110,7 +110,7 @@ impl App {
         let gpus = gpu_collector.collect();
         let system = sys_collector.collect();
         let device_count = gpu_collector.device_count;
-        let backend_summary = gpu_collector.backend_summary.clone();
+        let backend_summary = gpu_collector.backend_summary();
         let versions = gpu_collector.versions();
 
         let mut sysinfo = System::new()?;
@@ -171,6 +171,7 @@ impl App {
     pub fn tick(&mut self) {
         self.gpus = self.gpu_collector.collect();
         self.versions = self.gpu_collector.versions();
+        self.backend_summary = self.gpu_collector.backend_summary();
         self.device_count = self.gpus.len() as u32;
         if self.selected_gpu >= self.gpus.len() && !self.gpus.is_empty() {
             self.selected_gpu = self.gpus.len() - 1;
@@ -236,16 +237,13 @@ impl App {
                 let temp = gpu.temperature_celsius.unwrap_or(0) as f64;
                 push_history(&mut self.gpu_temp_history[i], temp);
 
-                let power_pct =
-                    if let (Some(usage), Some(limit)) = (gpu.power_usage_mw, gpu.power_limit_mw) {
-                        if limit > 0 {
-                            (usage as f64 / limit as f64) * 100.0
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    };
+                let power_pct = match (gpu.power_usage_mw, gpu.power_limit_mw) {
+                    (Some(usage), Some(limit)) if limit > 0 => {
+                        (usage as f64 / limit as f64) * 100.0
+                    }
+                    // Neuron publishes the percentage itself, not watts.
+                    _ => gpu.power_percent.map_or(0.0, f64::from),
+                };
                 push_history(&mut self.gpu_power_history[i], power_pct);
             }
         }
