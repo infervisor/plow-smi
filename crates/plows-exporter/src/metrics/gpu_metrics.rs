@@ -1,8 +1,11 @@
 //! GPU-specific Prometheus metrics (shared across AMD and NVIDIA).
 
 use once_cell::sync::Lazy;
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
 use prometheus::{GaugeVec, IntGaugeVec, Opts};
 
+use super::family::Family;
 use super::registry::{publish, REGISTRY};
 use super::soc_metrics::{self, SocChildren};
 use std::sync::Mutex;
@@ -45,9 +48,83 @@ pub struct GpuMetrics {
     /// 1 for the device's current telemetry state (`state` label: `live`,
     /// `idle`, `no lib`...), for backends that report one (TPUs).
     pub telemetry_state: IntGaugeVec,
-    /// Memory errors by `memory` (`device`, `sram`) and `type` label.
-    pub ecc_errors: IntGaugeVec,
 }
+
+/// Labels of `gpu_ecc_errors_total`: the GPU labels, then the memory
+/// (`device`, `sram`) and the kind of error.
+const ECC_LABELS: &[&str] = &[
+    "gpu_index",
+    "vendor",
+    "hostname",
+    "brand",
+    "uuid",
+    "memory",
+    "type",
+];
+
+/// Memory error counts as counters carrying the driver's own totals, built
+/// from the latest collection at scrape time (like the network counters), so
+/// `rate()` and `increase()` work and a device that goes away stops appearing.
+pub struct EccCounters {
+    family: Family,
+    latest: Mutex<Vec<([String; 7], u64)>>,
+}
+
+impl EccCounters {
+    fn new() -> Self {
+        Self {
+            family: Family::counter(
+                "gpu_ecc_errors_total",
+                "Memory errors counted by the driver since it loaded, by memory and type",
+                ECC_LABELS,
+            ),
+            latest: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn replace(&self, counts: Vec<([String; 7], u64)>) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = counts;
+    }
+}
+
+impl Collector for EccCounters {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![self.family.desc()]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut samples = self.family.samples();
+        for (labels, count) in latest.iter() {
+            let values: Vec<&str> = labels.iter().map(String::as_str).collect();
+            samples.push(&values, *count as f64);
+        }
+        let mut out = Vec::new();
+        samples.finish(&mut out);
+        out
+    }
+}
+
+/// Registered once; updated by [`update_gpu_metrics`].
+struct SharedEcc(std::sync::Arc<EccCounters>);
+
+impl Collector for SharedEcc {
+    fn desc(&self) -> Vec<&Desc> {
+        self.0.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.0.collect()
+    }
+}
+
+static ECC_COUNTERS: Lazy<std::sync::Arc<EccCounters>> = Lazy::new(|| {
+    let counters = std::sync::Arc::new(EccCounters::new());
+    REGISTRY
+        .register(Box::new(SharedEcc(std::sync::Arc::clone(&counters))))
+        .expect("unique GPU metric");
+    counters
+});
 
 impl GpuMetrics {
     fn new() -> Self {
@@ -83,25 +160,6 @@ impl GpuMetrics {
                 "gpu_fan_speed",
                 "GPU fan speed (percentage for NVIDIA, RPM for AMD)",
             ),
-            ecc_errors: {
-                let labels: Vec<&str> = GPU_LABELS
-                    .iter()
-                    .copied()
-                    .chain(["memory", "type"])
-                    .collect();
-                let gauge = IntGaugeVec::new(
-                    Opts::new(
-                        "gpu_ecc_errors",
-                        "Memory errors counted by the driver, by memory and type",
-                    ),
-                    &labels,
-                )
-                .expect("valid GPU metric");
-                REGISTRY
-                    .register(Box::new(gauge.clone()))
-                    .expect("unique GPU metric");
-                gauge
-            },
             telemetry_state: {
                 let labels: Vec<&str> = GPU_LABELS.iter().copied().chain(["state"]).collect();
                 let gauge = IntGaugeVec::new(
@@ -198,7 +256,7 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     previous.clear();
     // One series per device, for its current state only: rebuilt each time.
     GPU_METRICS.telemetry_state.reset();
-    GPU_METRICS.ecc_errors.reset();
+    let mut ecc = Vec::new();
     for snap in snapshots {
         let index = snap.index.to_string();
         let labels = [
@@ -215,12 +273,11 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
                 .set(1);
         }
         for e in &snap.ecc_errors {
-            GPU_METRICS
-                .ecc_errors
-                .with_label_values(&[
-                    labels[0], labels[1], labels[2], labels[3], labels[4], e.memory, e.kind,
-                ])
-                .set(i64::try_from(e.count).unwrap_or(i64::MAX));
+            let names = [
+                labels[0], labels[1], labels[2], labels[3], labels[4], e.memory, e.kind,
+            ]
+            .map(str::to_string);
+            ecc.push((names, e.count));
         }
         if snap.vendor == "apple" {
             if let Some(soc) = &snap.soc {
@@ -278,5 +335,42 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
                 .flatten()
                 .map(SocChildren::of),
         });
+    }
+    ECC_COUNTERS.replace(ecc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::family::render;
+
+    #[test]
+    fn ecc_counts_are_counters_with_the_drivers_totals() {
+        let counters = EccCounters::new();
+        let labels = |kind: &str| {
+            [
+                "0",
+                "aws",
+                "host",
+                "AWS Trainium2",
+                "NEURON-SN0",
+                "device",
+                kind,
+            ]
+            .map(str::to_string)
+        };
+        counters.replace(vec![(labels("uncorrected"), 2), (labels("corrected"), 7)]);
+        let text = render(counters);
+        assert!(text.contains("# TYPE gpu_ecc_errors_total counter"));
+        assert!(text.contains(
+            "gpu_ecc_errors_total{gpu_index=\"0\",vendor=\"aws\",hostname=\"host\",\
+             brand=\"AWS Trainium2\",uuid=\"NEURON-SN0\",memory=\"device\",type=\"uncorrected\"} 2"
+        ));
+        assert!(text.contains("type=\"corrected\""));
+
+        // A device that goes away stops appearing.
+        let empty = EccCounters::new();
+        empty.replace(Vec::new());
+        assert!(!render(empty).contains("gpu_ecc_errors_total"));
     }
 }

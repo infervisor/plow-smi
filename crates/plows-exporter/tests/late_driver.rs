@@ -72,7 +72,7 @@ fn neuron_devices_that_appear_after_startup_are_exported() {
         [
             "gpu_memory_used_bytes{",
             "gpu_power_percent{",
-            "gpu_ecc_errors{",
+            "gpu_ecc_errors_total{",
         ]
         .iter()
         .all(|m| text.contains(m))
@@ -80,7 +80,7 @@ fn neuron_devices_that_appear_after_startup_are_exported() {
     let line = |m: &str| text.lines().find(|l| l.starts_with(m)).unwrap().to_string();
     assert!(line("gpu_memory_used_bytes{").ends_with(" 4096"));
     assert!(line("gpu_power_percent{").ends_with(" 12.5"));
-    let ecc = line("gpu_ecc_errors{");
+    let ecc = line("gpu_ecc_errors_total{");
     assert!(ecc.contains("memory=\"device\"") && ecc.contains("type=\"uncorrected\""));
     assert!(ecc.ends_with(" 2"));
     let _ = std::fs::remove_dir_all(&root);

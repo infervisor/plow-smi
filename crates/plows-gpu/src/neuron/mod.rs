@@ -17,13 +17,14 @@
 //! - **Device memory**: `neuron_coreM/stats/memory_usage/device_mem/total`,
 //!   bytes currently allocated on the core's HBM.
 //! - **Temperature**: `stats/hardware/temperature`, one line per die (°C).
-//! - **Power**: `power/utilization`, a record of the driver's last window
-//!   (epoch timestamp, then min, max and average) as a percentage of the
-//!   board's maximum, refreshed about once a minute.
+//! - **Power**: `stats/hardware/power/utilization`, a record of the driver's
+//!   last window (`POWER_STATUS_VALID`, epoch timestamp, then min, max and
+//!   average) as a percentage of the board's maximum, refreshed about once a
+//!   minute.
 //!
 //! The layout moves between driver releases (driver 2.32 nests core counters
 //! under `stats/application/`; the public guide shows them directly under
-//! `stats/`, and puts power under `stats/`), so every path is looked up from a
+//! `stats/`, and puts power at `stats/power/`), so every path is looked up from a
 //! list of candidates. The devices are virtual: sysfs does not link them to
 //! their PCI functions.
 //!
@@ -63,7 +64,6 @@ const DEVICE_MEM: &[&str] = &["stats/memory_usage/device_mem/total"];
 
 /// Candidate paths (relative to a device directory) of the power record.
 const POWER: &[&str] = &[
-    "power/utilization",
     "stats/hardware/power/utilization",
     "stats/power/utilization",
 ];
@@ -433,8 +433,8 @@ pub(crate) mod tests {
         host.write(&format!("{d}/info/connected_devices"), "1, 3, 4, 12\n");
         host.write(&format!("{d}/stats/hardware/temperature"), "41\n44\n");
         host.write(
-            &format!("{d}/power/utilization"),
-            "1798793000,20.00,61.50,35.25\n",
+            &format!("{d}/stats/hardware/power/utilization"),
+            "POWER_STATUS_VALID,1798793000,20.00,61.50,35.25\n",
         );
         for c in 0..cores {
             set_core(host, n, c, 0, 1 << 30);

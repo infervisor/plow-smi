@@ -366,7 +366,7 @@ device) and are never written.
 | Memory total | Product specification (Trainium2 96 GiB; Trainium, Inferentia2 32 GiB): the driver does not publish capacity |
 | Temperature | Hottest die in `stats/hardware/temperature` |
 | Power | Average percentage of the board's maximum, from `stats/hardware/power/utilization`, as `gpu_power_percent` |
-| Memory errors | `stats/hardware/{mem,sram}_ecc_*`, as `gpu_ecc_errors{memory,type}` |
+| Memory errors | `stats/hardware/{mem,sram}_ecc_*`, as the counter `gpu_ecc_errors_total{memory,type}` |
 | Driver version | `/sys/module/neuron/version` |
 | Processes | `/proc/<pid>/fd` links to `/dev/neuronN`; runtime version from the `libnrt.so.<version>` the process maps |
 
@@ -383,8 +383,9 @@ labels them `vendor="aws"`.
 
 Validation: on a trn2.48xlarge (16 Trainium2 devices, 8 NeuronCores each),
 utilization and memory agree with `neuron-monitor` under load with driver
-2.32.27.0 and runtime 2.36.47.0. Live busy time was also checked with drivers
-2.25 to 2.31.
+2.32.27.0 and runtime 2.36.47.0. Busy time was also measured with drivers 2.25
+to 2.31: it is live from 2.30, and added only when a workload exits before
+that.
 
 ### Library search paths
 
