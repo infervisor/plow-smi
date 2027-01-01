@@ -361,24 +361,30 @@ device) and are never written.
 |------|--------|
 | Devices | `neuronN` directories, by index; one entry per device, `neuron_coreM` per NeuronCore |
 | Name, architecture, serial | `info/architecture/{device_name,arch_type}`, `info/serial_number` (UUID `NEURON-<serial>`) |
-| Utilization | Rate of the cores' accumulated busy time, `neuron_coreM/stats/application/other_info/nc_time_in_use/total`, averaged over the device's cores (the driver gives no unit; picoseconds match a loaded Trainium2 host) |
+| Utilization | Rate of the cores' accumulated busy time, `neuron_coreM/stats/application/other_info/nc_time_in_use/total`, averaged over the device's cores (picoseconds: agrees with `neuron-monitor`). Needs driver 2.30 or later |
 | Memory used | Sum of `neuron_coreM/stats/memory_usage/device_mem/total` |
 | Memory total | Product specification (Trainium2 96 GiB; Trainium, Inferentia2 32 GiB): the driver does not publish capacity |
 | Temperature | Hottest die in `stats/hardware/temperature` |
+| Power | Average percentage of the board's maximum, from `stats/hardware/power/utilization`, as `gpu_power_percent` |
+| Memory errors | `stats/hardware/{mem,sram}_ecc_*`, as `gpu_ecc_errors{memory,type}` |
 | Driver version | `/sys/module/neuron/version` |
 | Processes | `/proc/<pid>/fd` links to `/dev/neuronN`; runtime version from the `libnrt.so.<version>` the process maps |
 
 Utilization needs two readings: `top` and the exporter show it from their
-second refresh, and `ctl list` waits half a second for it. Power is published
-as a percentage of the board's maximum (`power/utilization`), not in watts,
-so it is not reported as power; PCI addresses are not linked from the
+second refresh, and `ctl list` waits half a second for it. Drivers before
+2.30 add a workload's busy time only when it exits, so utilization is not
+reported for them. Temperature needs a driver that publishes it (2.32 does,
+2.31 does not). Power is published as a percentage of the board's maximum, not
+in watts, so `gpu_power_usage_watts` is absent; PCI addresses are not linked from the
 driver's virtual devices; per-process device memory needs the driver's data
 store and is reported as 0 (unknown). Other users' processes need root to
 inspect. `ctl capabilities` lists Neuron devices as read-only; the exporter
 labels them `vendor="aws"`.
 
-Validation: sysfs layout checked on a trn2.48xlarge (16 Trainium2 devices,
-8 NeuronCores each) with driver 2.32.27.0 and runtime 2.36.47.0.
+Validation: on a trn2.48xlarge (16 Trainium2 devices, 8 NeuronCores each),
+utilization and memory agree with `neuron-monitor` under load with driver
+2.32.27.0 and runtime 2.36.47.0. Live busy time was also checked with drivers
+2.25 to 2.31.
 
 ### Library search paths
 

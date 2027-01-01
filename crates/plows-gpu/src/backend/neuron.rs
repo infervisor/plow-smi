@@ -38,6 +38,8 @@ pub struct NeuronBackend {
     identities: Vec<GpuDevice>,
     states: Vec<DeviceState>,
     driver_version: Option<String>,
+    /// See [`neuron::busy_time_is_live`].
+    busy_time_is_live: bool,
 }
 
 impl NeuronBackend {
@@ -51,7 +53,9 @@ impl NeuronBackend {
         let identities = devices.iter().enumerate().map(identity).collect();
         let states = vec![DeviceState::default(); devices.len()];
         let driver_version = neuron::driver_version(&root);
+        let busy_time_is_live = neuron::busy_time_is_live(driver_version.as_deref());
         let mut backend = Self {
+            busy_time_is_live,
             root,
             devices,
             identities,
@@ -80,6 +84,15 @@ impl NeuronBackend {
 
     fn state(&self, id: usize) -> Option<(&'static str, Option<String>)> {
         let s = self.states.get(id)?;
+        if !self.busy_time_is_live {
+            return Some((
+                "no util",
+                Some(format!(
+                    "Neuron driver {} publishes utilization only after a workload exits; 2.30 or later publishes it live",
+                    self.driver_version.as_deref().unwrap_or("(unknown)")
+                )),
+            ));
+        }
         if s.utilization.is_some() {
             return Some(("live", None));
         }
@@ -132,7 +145,10 @@ impl GpuBackend for NeuronBackend {
             let reading = neuron::read(device);
             match &state.baseline {
                 Some(base) if reading.at.duration_since(base.at) >= MIN_WINDOW => {
-                    state.utilization = neuron::utilization(base, &reading);
+                    state.utilization = self
+                        .busy_time_is_live
+                        .then(|| neuron::utilization(base, &reading))
+                        .flatten();
                     state.baseline = Some(reading.clone());
                 }
                 Some(_) => {}
@@ -144,6 +160,9 @@ impl GpuBackend for NeuronBackend {
 
     /// Wait out the first utilization window, at most `timeout`.
     fn wait_ready(&mut self, timeout: Duration) {
+        if !self.busy_time_is_live {
+            return;
+        }
         let Some(since) = self
             .states
             .iter()
@@ -289,6 +308,25 @@ mod tests {
         assert_eq!(b.telemetry_notice(0), None);
         // Device 1 did not move: idle.
         assert_eq!(b.utilization(1), Some(0.0));
+    }
+
+    /// An old driver's counter stands still under load and jumps when the
+    /// workload exits: neither the 0 % nor the 100 % may be reported.
+    #[test]
+    fn a_driver_without_live_busy_time_reports_no_utilization() {
+        let host = FakeHost::new("neuron-old-driver");
+        trn2(&host, 0, 1);
+        host.write("sys/module/neuron/version", "2.25.4.0\n");
+        let mut b = NeuronBackend::with_root(host.root.clone()).unwrap();
+        for busy_ps in [0, 10u64.pow(13)] {
+            set_core(&host, 0, 0, busy_ps, 1 << 30);
+            std::thread::sleep(MIN_WINDOW);
+            b.refresh();
+            assert_eq!(b.utilization(0), None);
+        }
+        assert_eq!(b.telemetry_state(0), Some("no util"));
+        assert!(b.telemetry_notice(0).unwrap().contains("2.25.4.0"));
+        assert_eq!(b.memory_used(0), Some(1 << 30));
     }
 
     #[test]

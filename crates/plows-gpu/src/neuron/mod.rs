@@ -211,6 +211,20 @@ pub fn driver_version(root: &Path) -> Option<String> {
     non_empty(&root.join(MODULE_VERSION))
 }
 
+/// Whether this driver adds a running process's busy time to sysfs as it
+/// accumulates. Before 2.30 it did so only when the process closed the device:
+/// the counter stands still under full load, then jumps (measured on Trainium2
+/// with drivers 2.25 to 2.32; a newer runtime does not help an old driver). An
+/// unreadable version counts as current.
+pub fn busy_time_is_live(driver_version: Option<&str>) -> bool {
+    let mut parts = driver_version.unwrap_or_default().split('.');
+    let mut next = || parts.next()?.parse::<u32>().ok();
+    match (next(), next()) {
+        (Some(major), Some(minor)) => (major, minor) >= (2, 30),
+        _ => true,
+    }
+}
+
 /// The driver's version on this host (under the host root).
 pub fn host_driver_version() -> Option<String> {
     driver_version(&crate::amdgpu::host_root())
@@ -611,6 +625,21 @@ pub(crate) mod tests {
         assert_eq!(driver_version(&host.root), None);
         host.write(MODULE_VERSION, "2.32.27.0\n");
         assert_eq!(driver_version(&host.root).as_deref(), Some("2.32.27.0"));
+    }
+
+    #[test]
+    fn busy_time_is_live_from_driver_2_30() {
+        for (version, live) in [
+            (Some("2.25.4.0"), false),
+            (Some("2.29.0.0"), false),
+            (Some("2.30.2.0"), true),
+            (Some("2.32.27.0"), true),
+            (Some("3.1.0.0"), true),
+            (Some("dev"), true),
+            (None, true),
+        ] {
+            assert_eq!(busy_time_is_live(version), live, "{version:?}");
+        }
     }
 
     /// This module reads and never writes: no sysfs file (counters clear on
