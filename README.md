@@ -6,12 +6,14 @@
 [![Infervisor](https://img.shields.io/badge/by-Infervisor-111111.svg)](https://infervisor.ai)
 
 Plow SMI is GPU observability and control for heterogeneous compute — NVIDIA,
-AMD, Intel, Apple Silicon and Google Cloud TPU — in one Rust workspace.
+AMD, Intel, Apple Silicon, Google Cloud TPU and AWS Neuron (Trainium,
+Inferentia) — in one Rust workspace.
 
 No GPU SDKs are required at compile time. NVIDIA NVML, Intel Level Zero and
 Google's `libtpu` are loaded at runtime with `dlopen`; AMD telemetry and control
 come directly from the `amdgpu` kernel driver (sysfs, hwmon, KFD, DRM fdinfo),
-so ROCm is not needed. Apple Silicon telemetry uses macOS system frameworks and
+so ROCm is not needed. AWS Neuron telemetry comes from the `neuron` kernel
+driver's sysfs, with no Neuron runtime library. Apple Silicon telemetry uses macOS system frameworks and
 no `sudo`. Vendor libraries that are missing are logged and skipped, so one
 binary also runs on CPU-only hosts and enables GPUs automatically when drivers
 are present.
@@ -22,7 +24,7 @@ are present.
 
 ## Highlights
 
-- **Multi-vendor telemetry:** NVIDIA, AMD, Intel, Apple Silicon, Google Cloud TPU and host system metrics, with multiple vendors active at once.
+- **Multi-vendor telemetry:** NVIDIA, AMD, Intel, Apple Silicon, Google Cloud TPU, AWS Neuron and host system metrics, with multiple vendors active at once.
 - **Prometheus exporter:** `/metrics` endpoint, per-device labels, network interface counters, WireGuard peer health and ICMP loss/RTT probes.
 - **Terminal monitor:** interactive GPU, CPU, memory and process dashboard with live charts and an adaptive layout.
 - **Control plane:** power limits, application clocks, performance levels and CPU frequency controls for NVIDIA, AMD and Linux cpufreq, plus profiles and capability discovery.
@@ -123,7 +125,7 @@ sudo plows-exporter --all --probe 10.100.0.1 --probe-wireguard-peers
 
 With no collector flags, the exporter enables every collector except probes.
 Use `--nvidia`, `--amd`, `--intel`, `--apple`, `--system`, `--tpu`,
-`--network`, `--wireguard` or `--all` to choose explicitly; when choosing
+`--neuron`, `--network`, `--wireguard` or `--all` to choose explicitly; when choosing
 specific collectors, add `--network` to include interface counters. `--all`
 includes network and WireGuard but never probes. Probes run only with
 `--probe <IPV4>` (repeatable) or `--probe-wireguard-peers`;
@@ -209,6 +211,7 @@ Control JSON uses **contract version 2**:
 | Intel | None | Level Zero + `libze_loader.so.1` |
 | Apple Silicon | None | macOS ARM64 system frameworks, no `sudo` |
 | Google Cloud TPU | None | PCI sysfs; a workload's `libtpu.so` for live metrics |
+| AWS Neuron (Trainium, Inferentia) | None | `neuron` kernel driver sysfs, no Neuron runtime |
 | System | None | OS CPU, memory, disk and network interfaces |
 
 Missing vendor libraries or drivers are logged and skipped — never fatal.
@@ -343,6 +346,39 @@ as given.
 Validation: TPU support was validated on a v6e-1 TPU VM with libtpu 0.0.17 and
 0.0.54. TPU support is included in every default build (the `tpu` cargo feature
 remains as an alias of `gpu`) and adds no link-time dependency.
+
+### AWS Neuron (Trainium, Inferentia)
+
+Neuron devices are read from the `neuron` kernel driver's sysfs
+(`/sys/devices/virtual/neuron_device/neuronN/`) and `/proc`. Only the driver
+has to be loaded: no `libnrt`, no Neuron SDK, and plow-smi never opens
+`/dev/neuronN`, so it takes none of the device's process slots and cannot
+disturb a running workload. It opens sysfs files read-only; several of them
+are writable by root (a write clears a counter, `ctrl/reset` resets the
+device) and are never written.
+
+| Data | Source |
+|------|--------|
+| Devices | `neuronN` directories, by index; one entry per device, `neuron_coreM` per NeuronCore |
+| Name, architecture, serial | `info/architecture/{device_name,arch_type}`, `info/serial_number` (UUID `NEURON-<serial>`) |
+| Utilization | Rate of the cores' accumulated busy time, `neuron_coreM/stats/application/other_info/nc_time_in_use/total`, averaged over the device's cores (the driver gives no unit; picoseconds match a loaded Trainium2 host) |
+| Memory used | Sum of `neuron_coreM/stats/memory_usage/device_mem/total` |
+| Memory total | Product specification (Trainium2 96 GiB; Trainium, Inferentia2 32 GiB): the driver does not publish capacity |
+| Temperature | Hottest die in `stats/hardware/temperature` |
+| Driver version | `/sys/module/neuron/version` |
+| Processes | `/proc/<pid>/fd` links to `/dev/neuronN`; runtime version from the `libnrt.so.<version>` the process maps |
+
+Utilization needs two readings: `top` and the exporter show it from their
+second refresh, and `ctl list` waits half a second for it. Power is published
+as a percentage of the board's maximum (`power/utilization`), not in watts,
+so it is not reported as power; PCI addresses are not linked from the
+driver's virtual devices; per-process device memory needs the driver's data
+store and is reported as 0 (unknown). Other users' processes need root to
+inspect. `ctl capabilities` lists Neuron devices as read-only; the exporter
+labels them `vendor="aws"`.
+
+Validation: sysfs layout checked on a trn2.48xlarge (16 Trainium2 devices,
+8 NeuronCores each) with driver 2.32.27.0 and runtime 2.36.47.0.
 
 ### Library search paths
 

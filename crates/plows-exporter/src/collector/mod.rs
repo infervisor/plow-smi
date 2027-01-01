@@ -22,7 +22,7 @@ use crate::error::Result;
 pub struct GpuSnapshot {
     /// Device index (0-based).
     pub index: u32,
-    /// Vendor identifier (`"nvidia"`, `"amd"`, `"intel"`, `"apple"` or `"google"`).
+    /// Vendor identifier (`"nvidia"`, `"amd"`, `"intel"`, `"apple"`, `"google"` or `"aws"`).
     pub vendor: &'static str,
     /// Hostname of this machine.
     pub hostname: String,

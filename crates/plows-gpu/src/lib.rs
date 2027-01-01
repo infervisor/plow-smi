@@ -24,6 +24,10 @@
 //! Live metrics come from `libtpu.so`, loaded at runtime only once a workload
 //! holds a chip (see [`TpuBackend`]).
 //!
+//! AWS Neuron devices (Trainium, Inferentia) need no library either: the
+//! `neuron` driver publishes identity, per-core busy time, device memory,
+//! temperature and power in sysfs (see [`neuron`] and [`NeuronBackend`]).
+//!
 //! # How loading works
 //!
 //! 1. [`ffi::dynlib::open_first`] tries a candidate list of sonames/paths.
@@ -71,6 +75,7 @@ pub mod error;
 pub mod ffi;
 pub mod loader;
 pub mod metrics;
+pub mod neuron;
 pub mod process;
 pub mod tpu;
 
@@ -83,4 +88,6 @@ pub use metrics::{
 };
 pub use process::GpuProcessInfo;
 
-pub use backend::{AmdBackend, AppleBackend, IntelBackend, NvidiaBackend, TpuBackend};
+pub use backend::{
+    AmdBackend, AppleBackend, IntelBackend, NeuronBackend, NvidiaBackend, TpuBackend,
+};

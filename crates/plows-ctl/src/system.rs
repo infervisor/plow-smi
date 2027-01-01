@@ -1,8 +1,8 @@
 //! The real machine: cpufreq sysfs plus the plows-gpu vendor backends.
 
 use plows_gpu::{
-    AmdBackend, AppleBackend, GpuBackend, GpuDevice, IntelBackend, NvidiaBackend, PowerLimits,
-    TpuBackend,
+    AmdBackend, AppleBackend, GpuBackend, GpuDevice, IntelBackend, NeuronBackend, NvidiaBackend,
+    PowerLimits, TpuBackend,
 };
 
 use crate::apply::PowerControl;
@@ -16,6 +16,7 @@ enum Slot {
     Amd(u32),
     Intel(u32),
     Tpu(u32),
+    Neuron(u32),
     Apple(u32),
 }
 
@@ -27,6 +28,8 @@ pub struct SystemControl {
     apple: Option<AppleBackend>,
     /// TPU chips, read-only. Identities only: no live sampler is started.
     tpus: Vec<GpuDevice>,
+    /// Neuron devices, read-only. Identities only.
+    neurons: Vec<GpuDevice>,
     /// Cross-vendor index → slot, in `plows-ctl list` order (the order
     /// `GpuManager` discovers backends in).
     slots: Vec<Slot>,
@@ -41,6 +44,7 @@ impl SystemControl {
         let intel = IntelBackend::try_load().ok();
         let apple = AppleBackend::try_load().ok();
         let tpus = TpuBackend::discover_devices().unwrap_or_default();
+        let neurons = NeuronBackend::discover_devices().unwrap_or_default();
         let mut slots = Vec::new();
         if let Some(b) = &nvidia {
             slots.extend((0..b.device_count() as u32).map(Slot::Nvidia));
@@ -52,6 +56,7 @@ impl SystemControl {
             slots.extend((0..b.device_count() as u32).map(Slot::Intel));
         }
         slots.extend((0..tpus.len() as u32).map(Slot::Tpu));
+        slots.extend((0..neurons.len() as u32).map(Slot::Neuron));
         if let Some(b) = &apple {
             slots.extend((0..b.device_count() as u32).map(Slot::Apple));
         }
@@ -62,6 +67,7 @@ impl SystemControl {
             intel,
             apple,
             tpus,
+            neurons,
             slots,
         }
     }
@@ -70,7 +76,7 @@ impl SystemControl {
         match slot {
             Slot::Nvidia(i) => self.nvidia.as_ref().and_then(|b| b.power_limits(i).ok()),
             Slot::Amd(i) => self.amd.as_ref().and_then(|b| b.power_limits(i).ok()),
-            Slot::Intel(_) | Slot::Tpu(_) | Slot::Apple(_) => None,
+            Slot::Intel(_) | Slot::Tpu(_) | Slot::Neuron(_) | Slot::Apple(_) => None,
         }
         .unwrap_or_default()
     }
@@ -89,6 +95,9 @@ impl SystemControl {
             Slot::Intel(_) => Err("Intel GPUs are read-only (Level Zero)".into()),
             Slot::Tpu(_) => {
                 Err("TPUs are read-only; power and clock control are unsupported".into())
+            }
+            Slot::Neuron(_) => {
+                Err("Neuron devices are read-only; power and clock control are unsupported".into())
             }
             Slot::Apple(_) => {
                 Err("Apple Silicon is read-only; power and clock control are unsupported".into())
@@ -156,6 +165,15 @@ impl SystemControl {
                 i,
                 self.tpus.get(i as usize).cloned(),
                 None,
+                None,
+                vec![],
+                None,
+            ),
+            Slot::Neuron(i) => (
+                "aws",
+                i,
+                self.neurons.get(i as usize).cloned(),
+                plows_gpu::neuron::host_driver_version(),
                 None,
                 vec![],
                 None,

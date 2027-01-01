@@ -59,6 +59,12 @@ in
       description = "Enable Google Cloud TPU metrics collection.";
     };
 
+    neuron = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Enable AWS Neuron (Trainium, Inferentia) metrics collection.";
+    };
+
     network = mkOption {
       type = types.bool;
       default = true;
@@ -96,7 +102,7 @@ in
     all = mkOption {
       type = types.bool;
       default = false;
-      description = "Enable every available collector (overrides the individual vendor/system/tpu flags).";
+      description = "Enable every available collector (overrides the individual vendor/system/tpu/neuron flags).";
     };
 
     interval = mkOption {
@@ -175,6 +181,7 @@ in
         ++ optional (!cfg.all && cfg.intel) "--intel"
         ++ optional (!cfg.all && cfg.system) "--system"
         ++ optional (!cfg.all && cfg.tpu) "--tpu"
+        ++ optional (!cfg.all && cfg.neuron) "--neuron"
         ++ optional (!cfg.all && cfg.network) "--network"
         ++ optional (!cfg.all && cfg.wireguard) "--wireguard"
         ++ concatMap (ip: [ "--probe" ip ]) cfg.probe

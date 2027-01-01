@@ -46,6 +46,10 @@ pub struct Config {
     #[arg(long)]
     pub tpu: bool,
 
+    /// Enable AWS Neuron metrics: Trainium and Inferentia (driver sysfs; no library, no device open).
+    #[arg(long)]
+    pub neuron: bool,
+
     /// Enable network interface counters: bytes, packets, errors, drops, link state (Linux/macOS).
     #[arg(long)]
     pub network: bool,
@@ -70,7 +74,7 @@ pub struct Config {
     #[arg(long, value_name = "GLOB")]
     pub network_include: Vec<String>,
 
-    /// Enable all collectors (--nvidia --amd --intel --apple --system --tpu --network --wireguard).
+    /// Enable all collectors (--nvidia --amd --intel --apple --system --tpu --neuron --network --wireguard).
     /// Probes send traffic, so they run only when asked for with --probe or --probe-wireguard-peers.
     #[arg(long)]
     pub all: bool,
@@ -107,6 +111,7 @@ impl Config {
             || self.intel_enabled()
             || self.apple_enabled()
             || self.tpu_enabled()
+            || self.neuron_enabled()
     }
 
     /// Returns true if Apple Silicon collection is enabled.
@@ -122,6 +127,11 @@ impl Config {
     /// Returns true if TPU collection is enabled (either explicitly or via --all).
     pub fn tpu_enabled(&self) -> bool {
         self.tpu || self.all
+    }
+
+    /// Returns true if Neuron collection is enabled (either explicitly or via --all).
+    pub fn neuron_enabled(&self) -> bool {
+        self.neuron || self.all
     }
 
     /// Returns true if network interface collection is enabled (either explicitly or via --all).
@@ -167,6 +177,14 @@ mod tests {
         assert!(tpu.tpu_enabled() && tpu.gpu_enabled());
         assert!(!tpu.nvidia_enabled() && !tpu.no_collectors_enabled());
         assert!(Config::parse_from(["plows-exporter", "--all"]).tpu_enabled());
+    }
+
+    #[test]
+    fn neuron_flag_enables_the_unified_accelerator_collector() {
+        let neuron = Config::parse_from(["plows-exporter", "--neuron"]);
+        assert!(neuron.neuron_enabled() && neuron.gpu_enabled());
+        assert!(!neuron.tpu_enabled() && !neuron.no_collectors_enabled());
+        assert!(Config::parse_from(["plows-exporter", "--all"]).neuron_enabled());
     }
 }
 

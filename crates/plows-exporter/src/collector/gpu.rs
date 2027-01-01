@@ -22,6 +22,8 @@ pub struct VendorFilter {
     pub apple: bool,
     /// Include Google Cloud TPU chips.
     pub tpu: bool,
+    /// Include AWS Neuron devices (Trainium, Inferentia).
+    pub neuron: bool,
 }
 
 impl VendorFilter {
@@ -33,6 +35,7 @@ impl VendorFilter {
             intel: true,
             apple: true,
             tpu: true,
+            neuron: true,
         }
     }
 
@@ -43,13 +46,14 @@ impl VendorFilter {
             Vendor::Intel => self.intel,
             Vendor::Apple => self.apple,
             Vendor::Google => self.tpu,
+            Vendor::Aws => self.neuron,
             _ => false,
         }
     }
 
     /// Whether at least one vendor is enabled.
     pub fn any(self) -> bool {
-        self.nvidia || self.amd || self.intel || self.apple || self.tpu
+        self.nvidia || self.amd || self.intel || self.apple || self.tpu || self.neuron
     }
 }
 

@@ -51,7 +51,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     // Validate configuration
     if config.no_collectors_enabled() {
-        warn!("No collectors enabled! Use --nvidia, --amd, --intel, --system, --tpu, or --all");
+        warn!("No collectors enabled! Use --nvidia, --amd, --intel, --system, --tpu, --neuron, or --all");
         warn!("Run with --help for usage information");
         info!("Defaulting to --all");
     }
@@ -60,7 +60,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     #[allow(unused_mut)] // Mutated only when the GPU feature is enabled.
     let mut manager = CollectorManager::new();
 
-    // Register unified GPU collector (plows-gpu: NVIDIA / AMD / Intel / Apple / TPU)
+    // Register unified GPU collector (plows-gpu: NVIDIA / AMD / Intel / Apple / TPU / Neuron)
     #[cfg(feature = "gpu")]
     {
         let default_all = config.no_collectors_enabled();
@@ -70,11 +70,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             intel: config.intel_enabled() || default_all,
             apple: config.apple_enabled() || default_all,
             tpu: config.tpu_enabled() || default_all,
+            neuron: config.neuron_enabled() || default_all,
         };
         if filter.any() {
             info!(
-                "Registering plows-gpu collector (nvidia={} amd={} intel={} apple={} tpu={})",
-                filter.nvidia, filter.amd, filter.intel, filter.apple, filter.tpu
+                "Registering plows-gpu collector (nvidia={} amd={} intel={} apple={} tpu={} neuron={})",
+                filter.nvidia,
+                filter.amd,
+                filter.intel,
+                filter.apple,
+                filter.tpu,
+                filter.neuron
             );
             let gpu = collector::gpu::GpuCollector::new(filter);
             if let Err(e) = manager.register(Box::new(gpu)).await {

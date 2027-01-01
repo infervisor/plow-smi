@@ -18,6 +18,8 @@ pub enum Vendor {
     Apple,
     /// Google Cloud TPU (PCI sysfs + runtime-loaded `libtpu`).
     Google,
+    /// AWS Neuron: Trainium and Inferentia (the `neuron` driver's sysfs).
+    Aws,
 }
 
 impl Vendor {
@@ -29,6 +31,7 @@ impl Vendor {
             Vendor::Intel => "intel",
             Vendor::Apple => "apple",
             Vendor::Google => "google",
+            Vendor::Aws => "aws",
         }
     }
 }

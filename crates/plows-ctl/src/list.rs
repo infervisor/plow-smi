@@ -10,7 +10,9 @@ use crate::{format_bytes, GpuListEntry, OutputFormat, NOT_AVAILABLE};
 pub fn list_all(format: &OutputFormat) -> Result<()> {
     let mut mgr = GpuManager::discover();
     if !mgr.has_gpu() {
-        anyhow::bail!("No GPUs or TPUs discovered (no NVML, amdgpu driver, Level Zero or TPU)");
+        anyhow::bail!(
+            "No GPUs, TPUs or Neuron devices discovered (no NVML, amdgpu driver, Level Zero, TPU or neuron driver)"
+        );
     }
     // One reading, so give background samplers (TPU) time for a first one.
     mgr.wait_ready(std::time::Duration::from_secs(15));
