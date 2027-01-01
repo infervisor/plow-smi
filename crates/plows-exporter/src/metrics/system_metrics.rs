@@ -135,6 +135,7 @@ pub static SYSTEM_METRICS: Lazy<SystemMetrics> = Lazy::new(SystemMetrics::new);
 pub fn update_system_metrics(snapshot: &crate::collector::system::SystemSnapshot) {
     let base_labels = &[snapshot.hostname.as_str(), snapshot.device_name.as_str()];
     let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _publishing = super::registry::publish();
     let base = || vec![snapshot.hostname.clone(), snapshot.device_name.clone()];
     let disks = snapshot
         .disks

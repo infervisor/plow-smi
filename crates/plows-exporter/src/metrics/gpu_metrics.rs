@@ -3,7 +3,7 @@
 use once_cell::sync::Lazy;
 use prometheus::{GaugeVec, IntGaugeVec, Opts};
 
-use super::registry::REGISTRY;
+use super::registry::{publish, REGISTRY};
 use super::soc_metrics::{self, SocChildren};
 use std::sync::Mutex;
 
@@ -127,6 +127,7 @@ static PREVIOUS: Mutex<Vec<PreviousDevice>> = Mutex::new(Vec::new());
 /// Update all GPU Prometheus gauges from a collection of snapshots.
 pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _publishing = publish();
     let integer_gauges = [
         &GPU_METRICS.gpu_utilization_percent,
         &GPU_METRICS.memory_utilization_percent,

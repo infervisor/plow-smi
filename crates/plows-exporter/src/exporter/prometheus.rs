@@ -6,7 +6,7 @@ use axum::{
 };
 use prometheus::{Encoder, TextEncoder};
 
-use crate::metrics::registry::REGISTRY;
+use crate::metrics::registry;
 
 /// HTTP handler that serves Prometheus metrics in text exposition format.
 pub async fn metrics_handler() -> Response {
@@ -16,7 +16,7 @@ pub async fn metrics_handler() -> Response {
 }
 
 fn encode_metrics() -> Response {
-    let metric_families = REGISTRY.gather();
+    let metric_families = registry::gather();
     let encoder = TextEncoder::new();
     let mut buffer = Vec::new();
 
