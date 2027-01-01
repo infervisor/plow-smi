@@ -2,7 +2,7 @@
 
 use tracing::{info, warn};
 
-use crate::backend::{AmdBackend, IntelBackend, NvidiaBackend, TpuBackend};
+use crate::backend::{AmdBackend, IntelBackend, NeuronBackend, NvidiaBackend, TpuBackend};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
 use crate::metrics::GpuBackend;
@@ -16,7 +16,7 @@ pub struct GpuManager {
 }
 
 impl GpuManager {
-    /// Probe NVIDIA → AMD → Intel → TPU (→ Apple) independently and keep every success.
+    /// Probe NVIDIA → AMD → Intel → TPU → Neuron (→ Apple) independently and keep every success.
     pub fn discover() -> Self {
         Self::discover_filtered(|_| true)
     }
@@ -85,6 +85,21 @@ impl GpuManager {
             }
         }
 
+        if allows(crate::Vendor::Aws) {
+            match NeuronBackend::try_load() {
+                Ok(b) => {
+                    info!(devices = b.device_count(), "Loaded Neuron backend");
+                    backends.push(Box::new(b));
+                }
+                Err(GpuError::NoDevices(reason)) => {
+                    info!(%reason, "No Neuron devices");
+                }
+                Err(e) => {
+                    warn!(error = %e, "Neuron backend unavailable");
+                }
+            }
+        }
+
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if allows(crate::Vendor::Apple) {
             match crate::AppleBackend::try_load() {
@@ -106,6 +121,12 @@ impl GpuManager {
     /// Build a manager from pre-constructed backends (tests / custom probes).
     pub fn from_backends(backends: Vec<Box<dyn GpuBackend>>) -> Self {
         Self { backends }
+    }
+
+    /// Add a backend that became available after discovery. It goes last, so
+    /// the devices already there keep their index.
+    pub fn add_backend(&mut self, backend: Box<dyn GpuBackend>) {
+        self.backends.push(backend);
     }
 
     /// Immutable view of active backends.

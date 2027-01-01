@@ -3,12 +3,14 @@
 mod amd;
 pub(crate) mod apple;
 mod intel;
+mod neuron;
 mod nvidia;
 mod tpu;
 
 pub use amd::AmdBackend;
 pub use apple::AppleBackend;
 pub use intel::IntelBackend;
+pub use neuron::NeuronBackend;
 pub use nvidia::NvidiaBackend;
 pub use tpu::{TpuBackend, LIBTPU_PATH_ENV};
 

@@ -283,18 +283,22 @@ fn draw_header_bar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(para, area);
 }
 
-/// `2 GPU(s)`, `4 TPU(s)` or `2 GPU(s) · 4 TPU(s)`.
+/// `2 GPU(s)`, `16 NPU(s)` or `2 GPU(s) · 4 TPU(s)`.
 fn device_count_label(gpus: &[plows_exporter::collector::GpuSnapshot]) -> String {
-    let tpus = gpus
-        .iter()
-        .filter(|g| device_kind(g.vendor) == "TPU")
-        .count();
-    let others = gpus.len() - tpus;
-    match (others, tpus) {
-        (_, 0) => format!("{others} GPU(s)"),
-        (0, _) => format!("{tpus} TPU(s)"),
-        _ => format!("{others} GPU(s) · {tpus} TPU(s)"),
+    let counts: Vec<String> = ["GPU", "TPU", "NPU"]
+        .into_iter()
+        .filter_map(|kind| {
+            let n = gpus
+                .iter()
+                .filter(|g| device_kind(g.vendor) == kind)
+                .count();
+            (n > 0).then(|| format!("{n} {kind}(s)"))
+        })
+        .collect();
+    if counts.is_empty() {
+        return "0 GPU(s)".into();
     }
+    counts.join(" · ")
 }
 
 /// Driver or runtime versions by vendor: `NV 550.54 · libtpu 0.0.17`.
@@ -898,7 +902,7 @@ fn draw_gpu_overview(frame: &mut Frame, app: &App, area: Rect) {
         let msg = Paragraph::new(Line::from(vec![
             Span::styled("  ⚠ ", Style::default().fg(YELLOW)),
             Span::styled(
-                "No GPU or TPU detected. Check drivers.",
+                "No GPU, TPU or Neuron device detected. Check drivers.",
                 Style::default().fg(GRAY),
             ),
         ]));
@@ -970,26 +974,41 @@ fn vendor_color(vendor: &str) -> Color {
         "intel" => BLUE,
         "apple" => MAGENTA,
         "google" => YELLOW,
+        "aws" => ORANGE,
         _ => GRAY,
     }
 }
 
-/// What a device is called: TPUs are not GPUs.
+/// What a device is called: TPUs and Neuron devices are not GPUs.
 fn device_kind(vendor: &str) -> &'static str {
-    if vendor == "google" {
-        "TPU"
-    } else {
-        "GPU"
+    match vendor {
+        "google" => "TPU",
+        "aws" => "NPU",
+        _ => "GPU",
     }
 }
 
-/// Device memory label: TPUs carry HBM.
+/// Device memory label: TPUs and Neuron devices carry HBM.
 fn memory_kind(vendor: &str) -> &'static str {
-    if vendor == "google" {
-        "HBM"
-    } else {
-        "MEM"
+    match vendor {
+        "google" | "aws" => "HBM",
+        _ => "MEM",
     }
+}
+
+/// `hbm` for devices that carry HBM ([`memory_kind`]), else `other`.
+fn hbm_or(vendor: &str, hbm: &'static str, other: &'static str) -> &'static str {
+    if memory_kind(vendor) == "HBM" {
+        hbm
+    } else {
+        other
+    }
+}
+
+/// Power as a percentage of the board's maximum, for devices that publish no
+/// watts (Neuron).
+fn power_percent_label(gpu: &plows_exporter::collector::GpuSnapshot) -> Option<String> {
+    gpu.power_percent.map(|p| format!("{p:.0}%"))
 }
 
 /// Utilization for a bar (0 when unknown) and its label (`N/A` when unknown,
@@ -1017,9 +1036,10 @@ fn memory_value(gpu: &plows_exporter::collector::GpuSnapshot) -> (f64, String) {
     }
 }
 
-/// TPU status after the name: the backend's notice, or that values are live.
-/// TPUs publish no temperature, power, fan or clocks, so those are not shown.
-fn tpu_status_span(gpu: &plows_exporter::collector::GpuSnapshot, width: usize) -> Span<'static> {
+/// Status after the name: the backend's notice, or that values are live. TPU
+/// rows always show it, as TPUs publish no temperature, power, fan or clocks;
+/// other devices show it when there is a notice.
+fn status_span(gpu: &plows_exporter::collector::GpuSnapshot, width: usize) -> Span<'static> {
     match &gpu.notice {
         Some(notice) => Span::styled(
             truncate_str(&format!("⚠ {notice}"), width),
@@ -1063,7 +1083,9 @@ fn draw_gpu_compact_row(
     let (temp_value, temp_fg) = temp_label(gpu.temperature_celsius);
     let power_label = gpu
         .power_usage_mw
-        .map_or_else(|| "N/A".to_string(), |mw| format!("{}W", mw / 1000));
+        .map(|mw| format!("{}W", mw / 1000))
+        .or_else(|| power_percent_label(gpu))
+        .unwrap_or_else(|| "N/A".to_string());
     // TPUs publish no temperature or power: one state column instead.
     let tail: Vec<Span> = if kind == "TPU" {
         let (word, color) = state_word(gpu);
@@ -1072,10 +1094,19 @@ fn draw_gpu_compact_row(
             Style::default().fg(color),
         )]
     } else {
-        vec![
+        let mut tail = vec![
             Span::styled(format!(" {temp_value:>5}"), Style::default().fg(temp_fg)),
             Span::styled(format!(" {power_label:>5}"), Style::default().fg(YELLOW)),
-        ]
+        ];
+        // Say in a word why a value is missing; the full row has the reason.
+        if gpu.notice.is_some() {
+            let (word, color) = state_word(gpu);
+            tail.push(Span::styled(
+                format!(" {word:>7}"),
+                Style::default().fg(color),
+            ));
+        }
+        tail
     };
     let tail_width: usize = tail.iter().map(|s| s.content.chars().count()).sum();
 
@@ -1147,7 +1178,9 @@ fn draw_gpu_row(
         (Some(usage), Some(limit)) => format!("{}/{}W", usage / 1000, limit / 1000),
         (Some(usage), None) => format!("{}W", usage / 1000),
         (None, Some(limit)) => format!("N/A/{}W", limit / 1000),
-        (None, None) => "Pwr:N/A".to_string(),
+        (None, None) => {
+            power_percent_label(gpu).map_or_else(|| "Pwr:N/A".to_string(), |p| format!("Pwr:{p}"))
+        }
     };
     let fan = gpu.fan_speed;
     let selected_marker = if idx == app.selected_gpu { "▶" } else { " " };
@@ -1175,7 +1208,7 @@ fn draw_gpu_row(
         let status_room = room.saturating_sub(brand.chars().count() + 3);
         name_spans.push(Span::styled(brand, Style::default().fg(WHITE)));
         name_spans.push(Span::styled(" │ ", Style::default().fg(DARK_GRAY)));
-        name_spans.push(tpu_status_span(gpu, status_room));
+        name_spans.push(status_span(gpu, status_room));
         Line::from(name_spans)
     } else {
         name_spans.extend([
@@ -1185,6 +1218,17 @@ fn draw_gpu_row(
             Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
             Span::styled(power_text, Style::default().fg(YELLOW)),
             Span::styled(" │ ", Style::default().fg(DARK_GRAY)),
+        ]);
+        if gpu.notice.is_some() {
+            // Why a value is missing matters more than the fan and clocks.
+            let used: usize = name_spans.iter().map(|s| s.content.chars().count()).sum();
+            let room = (area.width as usize).saturating_sub(used);
+            name_spans.push(status_span(gpu, room));
+            frame.render_widget(Paragraph::new(Line::from(name_spans)), rows[0]);
+            draw_gpu_bars(frame, gpu, rows[1], rows[2]);
+            return;
+        }
+        name_spans.extend([
             match fan {
                 Some(f) if gpu.vendor == "amd" => {
                     Span::styled(format!("Fan:{f}rpm"), Style::default().fg(CYAN))
@@ -1205,11 +1249,20 @@ fn draw_gpu_row(
         Line::from(name_spans)
     };
     frame.render_widget(Paragraph::new(name_line), rows[0]);
+    draw_gpu_bars(frame, gpu, rows[1], rows[2]);
+}
 
-    // Row 2: utilization bar
+/// The utilization and memory bars of a full overview row.
+fn draw_gpu_bars(
+    frame: &mut Frame,
+    gpu: &plows_exporter::collector::GpuSnapshot,
+    util_area: Rect,
+    mem_area: Rect,
+) {
+    let kind = device_kind(gpu.vendor);
     let (gpu_util, util_text) = util_value(gpu);
     // ` XXX[` + bar + text + `]`, as the memory bar below.
-    let bar_width = (rows[1].width as usize).saturating_sub(6 + util_text.len());
+    let bar_width = (util_area.width as usize).saturating_sub(6 + util_text.len());
     let (filled, empty) = htop_bar(bar_width, gpu_util);
     let util_line = Line::from(vec![
         Span::styled(format!(" {kind}"), Style::default().fg(GREEN)),
@@ -1219,11 +1272,10 @@ fn draw_gpu_row(
         Span::styled(util_text, Style::default().fg(pct_color(gpu_util))),
         Span::styled("]", Style::default().fg(DARK_GRAY)),
     ]);
-    frame.render_widget(Paragraph::new(util_line), rows[1]);
+    frame.render_widget(Paragraph::new(util_line), util_area);
 
-    // Row 3: Memory bar
     let (mem_pct, mem_text) = memory_value(gpu);
-    let mem_bar_width = (rows[2].width as usize).saturating_sub(6 + mem_text.len());
+    let mem_bar_width = (mem_area.width as usize).saturating_sub(6 + mem_text.len());
     let (filled, empty) = htop_bar(mem_bar_width, mem_pct);
     let mem_line = Line::from(vec![
         Span::styled(
@@ -1236,7 +1288,7 @@ fn draw_gpu_row(
         Span::styled(mem_text, Style::default().fg(WHITE)),
         Span::styled("]", Style::default().fg(DARK_GRAY)),
     ]);
-    frame.render_widget(Paragraph::new(mem_line), rows[2]);
+    frame.render_widget(Paragraph::new(mem_line), mem_area);
 }
 
 // ─── History Sparklines Section ─────────────────────────────────────────────
@@ -1423,7 +1475,7 @@ fn draw_apple_row(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnapsho
 
 fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
     if app.gpus.is_empty() {
-        let msg = Paragraph::new("No GPU or TPU detected")
+        let msg = Paragraph::new("No GPU, TPU or Neuron device detected")
             .style(Style::default().fg(RED))
             .block(
                 Block::default()
@@ -1476,9 +1528,9 @@ fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
             Block::default()
                 .title(Span::styled(
                     if tpu {
-                        " TPU Duty Cycle "
+                        " TPU Duty Cycle ".to_string()
                     } else {
-                        " GPU Utilization "
+                        format!(" {} Utilization ", device_kind(gpu.vendor))
                     },
                     Style::default().fg(GREEN),
                 ))
@@ -1515,7 +1567,7 @@ fn draw_gpu_detail(frame: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .title(Span::styled(
-                    if tpu { " HBM " } else { " VRAM " },
+                    hbm_or(gpu.vendor, " HBM ", " VRAM "),
                     Style::default().fg(BLUE),
                 ))
                 .borders(Borders::ALL)
@@ -1544,7 +1596,7 @@ fn draw_gpu_selector(frame: &mut Frame, app: &App, area: Rect) {
                 return format!(" TPU{i} {} ", state_word(g).0);
             }
             let (temp, _) = temp_label(g.temperature_celsius);
-            format!(" GPU{i} [{}] {temp} ", g.vendor)
+            format!(" {}{i} [{}] {temp} ", device_kind(g.vendor), g.vendor)
         })
         .collect();
     // Tabs do not scroll: show the window of titles that fits around the
@@ -1593,7 +1645,8 @@ fn draw_gpu_metrics(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnaps
         (Some(usage), Some(limit)) => format!("{:.0}/{:.0} W", watts(usage), watts(limit)),
         (Some(usage), None) => format!("{:.0} W", watts(usage)),
         (None, Some(limit)) => format!("N/A/{:.0} W", watts(limit)),
-        (None, None) => "N/A".to_string(),
+        (None, None) => power_percent_label(gpu)
+            .map_or_else(|| "N/A".to_string(), |p| format!("{p} of maximum")),
     };
     let fan = gpu.fan_speed;
     let name = Line::from(vec![
@@ -1616,7 +1669,7 @@ fn draw_gpu_metrics(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnaps
             name,
             Line::from(vec![
                 Span::styled(" Status: ", Style::default().fg(DARK_GRAY)),
-                tpu_status_span(gpu, usize::MAX),
+                status_span(gpu, usize::MAX),
             ]),
             Line::from(Span::styled(
                 " Temperature, power, fan and clocks are not published for TPUs",
@@ -1644,13 +1697,22 @@ fn draw_gpu_metrics(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnaps
                 None => Span::styled("N/A", Style::default().fg(DARK_GRAY)),
             },
         ]),
-        Line::from(vec![
-            Span::styled(" Clocks: ", Style::default().fg(DARK_GRAY)),
-            clock_span(gpu.clock_core_mhz),
-            Span::styled(" core  ", Style::default().fg(DARK_GRAY)),
-            clock_span(gpu.clock_memory_mhz),
-            Span::styled(" mem", Style::default().fg(DARK_GRAY)),
-        ]),
+        // The panel has three lines: a reason for a missing value takes the
+        // place of the clocks.
+        if gpu.notice.is_some() {
+            Line::from(vec![
+                Span::styled(" Status: ", Style::default().fg(DARK_GRAY)),
+                status_span(gpu, (area.width as usize).saturating_sub(11)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" Clocks: ", Style::default().fg(DARK_GRAY)),
+                clock_span(gpu.clock_core_mhz),
+                Span::styled(" core  ", Style::default().fg(DARK_GRAY)),
+                clock_span(gpu.clock_memory_mhz),
+                Span::styled(" mem", Style::default().fg(DARK_GRAY)),
+            ])
+        },
     ];
 
     let para = Paragraph::new(lines).block(block);
@@ -1660,10 +1722,8 @@ fn draw_gpu_metrics(frame: &mut Frame, gpu: &plows_exporter::collector::GpuSnaps
 fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
     let idx = app.selected_gpu;
     // TPUs publish no temperature or power: their two charts would stay empty.
-    let tpu = app
-        .gpus
-        .get(idx)
-        .is_some_and(|g| device_kind(g.vendor) == "TPU");
+    let vendor = app.gpus.get(idx).map_or("", |g| g.vendor);
+    let tpu = device_kind(vendor) == "TPU";
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints(if tpu {
@@ -1705,7 +1765,7 @@ fn draw_detail_sparklines(frame: &mut Frame, app: &App, area: Rect) {
             .block(
                 Block::default()
                     .title(Span::styled(
-                        if tpu { " HBM% " } else { " VRAM% " },
+                        hbm_or(vendor, " HBM% ", " VRAM% "),
                         Style::default().fg(BLUE),
                     ))
                     .borders(Borders::ALL)
@@ -2191,6 +2251,74 @@ mod tpu_tests {
             versions_label(&[("nvidia", "550.54".into()), ("google", "0.0.17".into())]),
             "NV 550.54 · libtpu 0.0.17"
         );
+    }
+}
+
+#[cfg(test)]
+mod neuron_tests {
+    use super::*;
+    use plows_exporter::collector::GpuSnapshot;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn neuron(state: &'static str, notice: Option<&str>) -> GpuSnapshot {
+        let mut g = GpuSnapshot::new(
+            0,
+            "aws",
+            "host".into(),
+            "AWS Trainium2".into(),
+            "NEURON-SN0".into(),
+        );
+        g.memory_total_bytes = Some(96 << 30);
+        g.memory_used_bytes = Some(24 << 30);
+        g.temperature_celsius = Some(44);
+        g.power_percent = Some(35.25);
+        g.state = Some(state);
+        g.notice = notice.map(str::to_string);
+        g
+    }
+
+    fn render(gpu: &GpuSnapshot) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(110, 5)).unwrap();
+        terminal
+            .draw(|frame| draw_gpu_metrics(frame, gpu, frame.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn power_is_shown_as_a_share_of_the_maximum() {
+        let text = render(&neuron("live", None));
+        assert!(text.contains("NPU 0 [aws]"), "{text}");
+        assert!(text.contains("Power: 35% of maximum"), "{text}");
+        assert!(text.contains("Clocks:") && !text.contains("Status:"));
+        assert_eq!(memory_kind("aws"), "HBM");
+    }
+
+    #[test]
+    fn a_missing_utilization_is_explained() {
+        let old = neuron("no util", Some("Neuron driver 2.25.4.0 is too old"));
+        let text = render(&old);
+        assert!(
+            text.contains("⚠ Neuron driver 2.25.4.0 is too old"),
+            "{text}"
+        );
+        assert_eq!(util_value(&old).1.trim(), "N/A");
+        assert_eq!(state_word(&old), ("no util", YELLOW));
+    }
+
+    #[test]
+    fn devices_are_counted_by_kind() {
+        let gpu = GpuSnapshot::new(0, "nvidia", "h".into(), "x".into(), "u".into());
+        let n = neuron("live", None);
+        assert_eq!(device_count_label(&[n.clone(), n.clone()]), "2 NPU(s)");
+        assert_eq!(device_count_label(&[gpu, n]), "1 GPU(s) · 1 NPU(s)");
+        assert_eq!(device_count_label(&[]), "0 GPU(s)");
     }
 }
 

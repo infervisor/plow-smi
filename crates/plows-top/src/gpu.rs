@@ -8,8 +8,6 @@ use plows_gpu::GpuProcessInfo;
 pub struct GpuCollector {
     inner: ExporterGpuCollector,
     pub device_count: u32,
-    /// Human-readable backend mix, e.g. `nvidia:1 amd:2`.
-    pub backend_summary: String,
     initialized: bool,
     runtime: tokio::runtime::Runtime,
 }
@@ -29,16 +27,9 @@ impl GpuCollector {
             Err(_) => (false, 0),
         };
 
-        let backend_summary = if initialized {
-            inner.backend_summary()
-        } else {
-            String::new()
-        };
-
         Self {
             inner,
             device_count,
-            backend_summary,
             initialized,
             runtime: rt,
         }
@@ -53,6 +44,11 @@ impl GpuCollector {
         self.runtime
             .block_on(self.inner.collect())
             .unwrap_or_default()
+    }
+
+    /// Human-readable backend mix, e.g. `nvidia:1 amd:2`.
+    pub fn backend_summary(&self) -> String {
+        self.inner.backend_summary()
     }
 
     /// Driver or runtime-library version per vendor (libtpu appears once a

@@ -63,7 +63,21 @@ crates/plows-gpu/src/
   ffi/               dynlib + NVML / Level Zero ABI
   amdgpu/            amdgpu sysfs + hwmon, KFD topology/process VRAM, DRM fdinfo, pci.ids
   tpu/               TPU chips and generation from PCI sysfs; holders and their libtpu from /proc
+  neuron/            AWS Neuron devices and live values from the neuron driver's sysfs; holders from /proc
 ```
+
+**AWS Neuron without FFI:** the `neuron` driver sums the runtime's per-process
+counters into sysfs, so `NeuronBackend` reads identity, per-core busy time,
+device memory and temperature from `/sys/devices/virtual/neuron_device`, and
+holders from `/proc/<pid>/fd`, with no library and no open of `/dev/neuronN`
+(opening one takes a process slot on the device). Reads are synchronous, like
+AMD's; utilization is the busy-time rate between refreshes at least 500 ms
+apart. Devices and the driver version are read again on each refresh, as the
+driver publishes devices one by one and can be loaded or upgraded later; the
+exporter and `top` add the backend when its driver appears after startup.
+Paths are looked up from candidate lists because the layout differs
+between driver releases. The module never opens a file for writing, and a test
+checks its source for that.
 
 **TPU:** chips are PCI functions with Google's vendor id, decoded into a
 generation without any library, so discovery covers any number of chips and
@@ -92,7 +106,7 @@ refresh is a handful of small file reads per GPU. All paths sit under a host roo
 (`PLOWS_HOST_ROOT`, default `/`), which also lets the unit tests run against a
 fake sysfs tree.
 
-**Discovery:** try NVIDIA, AMD, Intel and TPU independently. Successes stay active together.
+**Discovery:** try NVIDIA, AMD, Intel, TPU and Neuron independently. Successes stay active together.
 
 **Public surface:**
 
@@ -138,7 +152,7 @@ workers. The prober reads the WireGuard snapshot to find peer targets.
 
 ## Vendor filter (exporter)
 
-CLI flags `--nvidia`, `--amd`, `--intel`, `--apple`, `--tpu`, `--all` map to `VendorFilter`.
+CLI flags `--nvidia`, `--amd`, `--intel`, `--apple`, `--tpu`, `--neuron`, `--all` map to `VendorFilter`.
 Filtered discovery probes only selected vendors, avoiding unused sampler threads.
 
 ## Adding a vendor

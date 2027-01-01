@@ -1,9 +1,12 @@
 //! GPU-specific Prometheus metrics (shared across AMD and NVIDIA).
 
 use once_cell::sync::Lazy;
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
 use prometheus::{GaugeVec, IntGaugeVec, Opts};
 
-use super::registry::REGISTRY;
+use super::family::Family;
+use super::registry::{publish, REGISTRY};
 use super::soc_metrics::{self, SocChildren};
 use std::sync::Mutex;
 
@@ -37,6 +40,7 @@ pub struct GpuMetrics {
     pub memory_free_bytes: IntGaugeVec,
     pub power_usage_watts: GaugeVec,
     pub power_limit_watts: GaugeVec,
+    pub power_percent: GaugeVec,
     pub clock_core_mhz: IntGaugeVec,
     pub clock_memory_mhz: IntGaugeVec,
     pub temperature_celsius: IntGaugeVec,
@@ -45,6 +49,82 @@ pub struct GpuMetrics {
     /// `idle`, `no lib`...), for backends that report one (TPUs).
     pub telemetry_state: IntGaugeVec,
 }
+
+/// Labels of `gpu_ecc_errors_total`: the GPU labels, then the memory
+/// (`device`, `sram`) and the kind of error.
+const ECC_LABELS: &[&str] = &[
+    "gpu_index",
+    "vendor",
+    "hostname",
+    "brand",
+    "uuid",
+    "memory",
+    "type",
+];
+
+/// Memory error counts as counters carrying the driver's own totals, built
+/// from the latest collection at scrape time (like the network counters), so
+/// `rate()` and `increase()` work and a device that goes away stops appearing.
+pub struct EccCounters {
+    family: Family,
+    latest: Mutex<Vec<([String; 7], u64)>>,
+}
+
+impl EccCounters {
+    fn new() -> Self {
+        Self {
+            family: Family::counter(
+                "gpu_ecc_errors_total",
+                "Memory errors counted by the driver since it loaded, by memory and type",
+                ECC_LABELS,
+            ),
+            latest: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn replace(&self, counts: Vec<([String; 7], u64)>) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = counts;
+    }
+}
+
+impl Collector for EccCounters {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![self.family.desc()]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut samples = self.family.samples();
+        for (labels, count) in latest.iter() {
+            let values: Vec<&str> = labels.iter().map(String::as_str).collect();
+            samples.push(&values, *count as f64);
+        }
+        let mut out = Vec::new();
+        samples.finish(&mut out);
+        out
+    }
+}
+
+/// Registered once; updated by [`update_gpu_metrics`].
+struct SharedEcc(std::sync::Arc<EccCounters>);
+
+impl Collector for SharedEcc {
+    fn desc(&self) -> Vec<&Desc> {
+        self.0.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.0.collect()
+    }
+}
+
+static ECC_COUNTERS: Lazy<std::sync::Arc<EccCounters>> = Lazy::new(|| {
+    let counters = std::sync::Arc::new(EccCounters::new());
+    REGISTRY
+        .register(Box::new(SharedEcc(std::sync::Arc::clone(&counters))))
+        .expect("unique GPU metric");
+    counters
+});
 
 impl GpuMetrics {
     fn new() -> Self {
@@ -65,6 +145,11 @@ impl GpuMetrics {
                 "Current GPU power draw in watts",
             ),
             power_limit_watts: gpu_float_gauge("gpu_power_limit_watts", "GPU power limit in watts"),
+            power_percent: gpu_float_gauge(
+                "gpu_power_percent",
+                "Average power draw as a percentage of the board's maximum, for drivers that \
+                 publish no watts (AWS Neuron; refreshed about once a minute)",
+            ),
             clock_core_mhz: gpu_gauge("gpu_clock_core_mhz", "GPU core/graphics clock speed in MHz"),
             clock_memory_mhz: gpu_gauge("gpu_clock_memory_mhz", "GPU memory clock speed in MHz"),
             temperature_celsius: gpu_gauge(
@@ -127,6 +212,7 @@ static PREVIOUS: Mutex<Vec<PreviousDevice>> = Mutex::new(Vec::new());
 /// Update all GPU Prometheus gauges from a collection of snapshots.
 pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _publishing = publish();
     let integer_gauges = [
         &GPU_METRICS.gpu_utilization_percent,
         &GPU_METRICS.memory_utilization_percent,
@@ -158,6 +244,7 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
             }
             let _ = GPU_METRICS.power_usage_watts.remove_label_values(&labels);
             let _ = GPU_METRICS.power_limit_watts.remove_label_values(&labels);
+            let _ = GPU_METRICS.power_percent.remove_label_values(&labels);
         }
         if let Some(soc) = &old.soc {
             match current.and_then(|s| s.soc.as_ref()) {
@@ -169,6 +256,7 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     previous.clear();
     // One series per device, for its current state only: rebuilt each time.
     GPU_METRICS.telemetry_state.reset();
+    let mut ecc = Vec::new();
     for snap in snapshots {
         let index = snap.index.to_string();
         let labels = [
@@ -183,6 +271,13 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
                 .telemetry_state
                 .with_label_values(&[labels[0], labels[1], labels[2], labels[3], labels[4], state])
                 .set(1);
+        }
+        for e in &snap.ecc_errors {
+            let names = [
+                labels[0], labels[1], labels[2], labels[3], labels[4], e.memory, e.kind,
+            ]
+            .map(str::to_string);
+            ecc.push((names, e.count));
         }
         if snap.vendor == "apple" {
             if let Some(soc) = &snap.soc {
@@ -208,11 +303,21 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
             }
         }
         for (gauge, value) in [
-            (&GPU_METRICS.power_usage_watts, snap.power_usage_mw),
-            (&GPU_METRICS.power_limit_watts, snap.power_limit_mw),
+            (
+                &GPU_METRICS.power_usage_watts,
+                snap.power_usage_mw.map(|mw| mw as f64 / 1000.0),
+            ),
+            (
+                &GPU_METRICS.power_limit_watts,
+                snap.power_limit_mw.map(|mw| mw as f64 / 1000.0),
+            ),
+            (
+                &GPU_METRICS.power_percent,
+                snap.power_percent.map(f64::from),
+            ),
         ] {
             if let Some(value) = value {
-                gauge.with_label_values(&labels).set(value as f64 / 1000.0);
+                gauge.with_label_values(&labels).set(value);
             } else {
                 let _ = gauge.remove_label_values(&labels);
             }
@@ -230,5 +335,42 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
                 .flatten()
                 .map(SocChildren::of),
         });
+    }
+    ECC_COUNTERS.replace(ecc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::family::render;
+
+    #[test]
+    fn ecc_counts_are_counters_with_the_drivers_totals() {
+        let counters = EccCounters::new();
+        let labels = |kind: &str| {
+            [
+                "0",
+                "aws",
+                "host",
+                "AWS Trainium2",
+                "NEURON-SN0",
+                "device",
+                kind,
+            ]
+            .map(str::to_string)
+        };
+        counters.replace(vec![(labels("uncorrected"), 2), (labels("corrected"), 7)]);
+        let text = render(counters);
+        assert!(text.contains("# TYPE gpu_ecc_errors_total counter"));
+        assert!(text.contains(
+            "gpu_ecc_errors_total{gpu_index=\"0\",vendor=\"aws\",hostname=\"host\",\
+             brand=\"AWS Trainium2\",uuid=\"NEURON-SN0\",memory=\"device\",type=\"uncorrected\"} 2"
+        ));
+        assert!(text.contains("type=\"corrected\""));
+
+        // A device that goes away stops appearing.
+        let empty = EccCounters::new();
+        empty.replace(Vec::new());
+        assert!(!render(empty).contains("gpu_ecc_errors_total"));
     }
 }

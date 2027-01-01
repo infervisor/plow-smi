@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Cross-platform GPU and TPU metrics via runtime dlopen of NVML, Level Zero and libtpu, and the amdgpu driver's sysfs — no compile-time SDKs"
+description = "Cross-platform GPU, TPU and Neuron metrics via runtime dlopen of NVML, Level Zero and libtpu, and the amdgpu and neuron drivers' sysfs — no compile-time SDKs"
 license.workspace = true
 readme = "README.md"
-keywords = ["gpu", "tpu", "metrics", "nvml", "amdgpu"]
+keywords = ["gpu", "tpu", "neuron", "metrics", "nvml"]
 categories = ["hardware-support", "api-bindings"]
 
 [dependencies]

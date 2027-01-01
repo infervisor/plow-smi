@@ -304,7 +304,7 @@ pub fn mapped_libtpu(root: &Path, pid: u32) -> Option<PathBuf> {
 
 /// The path column of a `/proc/<pid>/maps` line: everything after the fifth
 /// field, so paths containing spaces stay whole.
-fn maps_path(line: &str) -> Option<&str> {
+pub(crate) fn maps_path(line: &str) -> Option<&str> {
     let mut rest = line;
     for _ in 0..5 {
         rest = rest.trim_start();

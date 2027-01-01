@@ -10,7 +10,9 @@ use crate::{format_bytes, GpuListEntry, OutputFormat, NOT_AVAILABLE};
 pub fn list_all(format: &OutputFormat) -> Result<()> {
     let mut mgr = GpuManager::discover();
     if !mgr.has_gpu() {
-        anyhow::bail!("No GPUs or TPUs discovered (no NVML, amdgpu driver, Level Zero or TPU)");
+        anyhow::bail!(
+            "No GPUs, TPUs or Neuron devices discovered (no NVML, amdgpu driver, Level Zero, TPU or neuron driver)"
+        );
     }
     // One reading, so give background samplers (TPU) time for a first one.
     mgr.wait_ready(std::time::Duration::from_secs(15));
@@ -28,6 +30,7 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
             }
             entries.push((
                 vendor,
+                m.utilization.map(|u| u as i64),
                 GpuListEntry {
                     index: global,
                     name: device.model,
@@ -53,7 +56,7 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
         OutputFormat::Json => {
             let json: Vec<_> = entries
                 .iter()
-                .map(|(vendor, e)| {
+                .map(|(vendor, utilization, e)| {
                     let notice = notices
                         .iter()
                         .find(|(i, _)| *i == e.index)
@@ -63,6 +66,7 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
                         "vendor": vendor,
                         "name": e.name,
                         "uuid": e.uuid,
+                        "utilization_percent": utilization,
                         "temperature_c": e.temperature_c,
                         "power_w": e.power_w,
                         "power_limit_w": e.power_limit_w,
@@ -81,21 +85,23 @@ pub fn list_all(format: &OutputFormat) -> Result<()> {
             );
             println!("{}", "─".repeat(90));
             println!(
-                "{:>3} {:8} {:28} {:>6} {:>12} {:>16}",
+                "{:>3} {:8} {:28} {:>5} {:>6} {:>12} {:>16}",
                 "ID".bold(),
                 "Vendor".bold(),
                 "Name".bold(),
+                "Util".bold(),
                 "Temp".bold(),
                 "Power".bold(),
                 "Memory".bold()
             );
             println!("{}", "─".repeat(90));
-            for (vendor, e) in &entries {
+            for (vendor, utilization, e) in &entries {
                 println!(
-                    "{:>3} {:8} {:28} {:>6} {:>12} {:>16}",
+                    "{:>3} {:8} {:28} {:>5} {:>6} {:>12} {:>16}",
                     e.index.to_string().cyan(),
                     vendor,
                     e.name,
+                    utilization.map_or_else(|| NOT_AVAILABLE.into(), |u| format!("{u}%")),
                     e.temperature_cell(),
                     e.power_cell(),
                     e.memory_cell(),
