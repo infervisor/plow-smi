@@ -370,6 +370,10 @@ device) and are never written.
 | Driver version | `/sys/module/neuron/version` |
 | Processes | `/proc/<pid>/fd` links to `/dev/neuronN`; runtime version from the `libnrt.so.<version>` the process maps |
 
+Devices are listed again on every refresh, so ones that appear while the
+driver is still loading, or after it is upgraded, show up without a restart.
+`top` calls them NPUs and shows power as a percentage.
+
 Utilization needs two readings: `top` and the exporter show it from their
 second refresh, and `ctl list` waits half a second for it. Drivers before
 2.30 add a workload's busy time only when it exits, so utilization is not

@@ -42,11 +42,22 @@ fn values(text: &str, metric: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Stops the writer when the test body ends, also by a panic: the scope waits
+/// for its threads before it lets a panic through.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn a_scrape_during_an_update_is_complete_and_consistent() {
     update_gpu_metrics(&snapshots(0));
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
         scope.spawn(|| {
             let mut used = 0;
             while !stop.load(Ordering::Relaxed) {
@@ -71,7 +82,6 @@ fn a_scrape_during_an_update_is_complete_and_consistent() {
                 && free.iter().all(|f| *f == TOTAL - used[0]);
             (!whole).then(|| format!("{states} states, used {used:?}, free {free:?}"))
         });
-        stop.store(true, Ordering::Relaxed);
         assert_eq!(bad, None, "a scrape saw a half-finished update");
     });
 }

@@ -148,11 +148,6 @@ impl Device {
     }
 }
 
-/// Whether the driver publishes any device on this host right now.
-pub fn present() -> bool {
-    discover(&crate::amdgpu::host_root()).is_ok()
-}
-
 /// Every Neuron device the driver publishes, ordered by index.
 pub fn discover(root: &Path) -> Result<Vec<Device>> {
     let dir = root.join(SYSFS_DIR);

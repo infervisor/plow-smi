@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -33,39 +34,54 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn neuron_devices_that_appear_after_startup_are_exported() {
-    let root = tempfile_dir();
+fn start(collectors: &[&str], root: &Path) -> (Exporter, u16) {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
-    let _exporter = Exporter(
+    let exporter = Exporter(
         Command::new(env!("CARGO_BIN_EXE_plows-exporter"))
-            .args(["--neuron", "--interval", "1", "--bind", "127.0.0.1"])
+            .args(collectors)
+            .args(["--interval", "1", "--bind", "127.0.0.1"])
             .args(["--port", &port.to_string()])
-            .env("PLOWS_HOST_ROOT", &root)
+            .env("PLOWS_HOST_ROOT", root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
     wait_for("exporter", || scrape(port).is_some());
-    assert!(!scrape(port).unwrap().contains("vendor=\"aws\""));
+    (exporter, port)
+}
 
-    let device = root.join("sys/devices/virtual/neuron_device/neuron0");
-    for (file, text) in [
-        ("info/architecture/device_name", "Trainium2"),
-        ("info/serial_number", "late"),
-        ("neuron_core0/stats/memory_usage/device_mem/total", "4096"),
-        ("stats/hardware/mem_ecc_uncorrected", "2"),
-        ("stats/hardware/power/utilization", "1,10.0,20.0,12.5"),
-    ] {
-        let path = device.join(file);
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (file, text) in files {
+        let path = root.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
+}
+
+const SYSFS: &str = "sys/devices/virtual/neuron_device";
+
+#[test]
+fn neuron_devices_that_appear_after_startup_are_exported() {
+    let root = temp_root("alone");
+    let (_exporter, port) = start(&["--neuron"], &root);
+    assert!(!scrape(port).unwrap().contains("vendor=\"aws\""));
+
+    let device = root.join(SYSFS).join("neuron0");
+    write(
+        &device,
+        &[
+            ("info/architecture/device_name", "Trainium2"),
+            ("info/serial_number", "late"),
+            ("neuron_core0/stats/memory_usage/device_mem/total", "4096"),
+            ("stats/hardware/mem_ecc_uncorrected", "2"),
+            ("stats/hardware/power/utilization", "1,10.0,20.0,12.5"),
+        ],
+    );
     let mut text = String::new();
     wait_for("device in the metrics", || {
         text = scrape(port).unwrap_or_default();
@@ -83,11 +99,73 @@ fn neuron_devices_that_appear_after_startup_are_exported() {
     let ecc = line("gpu_ecc_errors_total{");
     assert!(ecc.contains("memory=\"device\"") && ecc.contains("type=\"uncorrected\""));
     assert!(ecc.ends_with(" 2"));
+
+    // The driver is still adding devices: the next one is picked up too.
+    write(
+        &root.join(SYSFS).join("neuron1"),
+        &[("info/serial_number", "later")],
+    );
+    wait_for("second device", || {
+        scrape(port).is_some_and(|t| t.contains("uuid=\"NEURON-later\""))
+    });
+
+    // Unloaded: its devices leave the metrics.
+    std::fs::remove_dir_all(root.join("sys")).unwrap();
+    wait_for("devices to go", || {
+        scrape(port).is_some_and(|t| !t.contains("vendor=\"aws\""))
+    });
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("plows-late-driver-{}", std::process::id()));
+/// Another vendor's device at startup does not end the wait for Neuron, and
+/// keeps its index when Neuron devices appear.
+#[test]
+fn neuron_devices_are_found_late_next_to_another_vendor() {
+    let root = temp_root("mixed");
+    std::fs::create_dir_all(root.join("sys/bus/pci/drivers/amdgpu/0000:03:00.0")).unwrap();
+    let amd = "sys/bus/pci/devices/0000:03:00.0";
+    write(
+        &root.join(amd),
+        &[
+            ("class", "0x030000"),
+            ("vendor", "0x1002"),
+            ("device", "0x7551"),
+            ("gpu_busy_percent", "42"),
+            ("mem_info_vram_used", "1024"),
+            ("mem_info_vram_total", "4096"),
+        ],
+    );
+    let (_exporter, port) = start(&["--amd", "--neuron"], &root);
+    let has = |labels: &str| {
+        scrape(port).is_some_and(|t| {
+            t.lines()
+                .any(|l| l.starts_with("gpu_memory_used_bytes{") && l.contains(labels))
+        })
+    };
+    // Labels are written in name order.
+    let amd_series = || {
+        scrape(port).is_some_and(|t| {
+            t.lines().any(|l| {
+                l.starts_with("gpu_memory_used_bytes{")
+                    && l.contains("vendor=\"amd\"")
+                    && l.contains("gpu_index=\"0\"")
+            })
+        })
+    };
+    wait_for("AMD device", amd_series);
+    assert!(!has("vendor=\"aws\""));
+
+    write(
+        &root.join(SYSFS).join("neuron0"),
+        &[("neuron_core0/stats/memory_usage/device_mem/total", "4096")],
+    );
+    wait_for("Neuron device", || has("vendor=\"aws\""));
+    assert!(amd_series());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("plows-late-driver-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

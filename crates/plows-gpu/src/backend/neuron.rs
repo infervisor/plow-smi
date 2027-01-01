@@ -6,6 +6,10 @@
 //! readings at least [`MIN_WINDOW`] apart: the first refresh sets a baseline,
 //! and later ones report the rate since the previous reading.
 //! [`GpuBackend::wait_ready`] waits out that first window for one-shot callers.
+//!
+//! Each refresh also lists the devices again. The driver publishes them one by
+//! one while it loads, and it can be unloaded or upgraded under a running
+//! monitor, so what was there at startup is not kept as the truth.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -49,21 +53,43 @@ impl NeuronBackend {
     }
 
     fn with_root(root: PathBuf) -> Result<Self> {
-        let devices = neuron::discover(&root)?;
-        let identities = devices.iter().enumerate().map(identity).collect();
-        let states = vec![DeviceState::default(); devices.len()];
-        let driver_version = neuron::driver_version(&root);
-        let busy_time_is_live = neuron::busy_time_is_live(driver_version.as_deref());
+        neuron::discover(&root)?;
         let mut backend = Self {
-            busy_time_is_live,
             root,
-            devices,
-            identities,
-            states,
-            driver_version,
+            devices: Vec::new(),
+            identities: Vec::new(),
+            states: Vec::new(),
+            driver_version: None,
+            busy_time_is_live: true,
         };
         backend.refresh();
         Ok(backend)
+    }
+
+    /// Follow what the driver publishes now: its version and its devices.
+    /// A device that did not change keeps its state, unless the driver did.
+    fn rediscover(&mut self) {
+        let driver_version = neuron::driver_version(&self.root);
+        if driver_version != self.driver_version {
+            self.busy_time_is_live = neuron::busy_time_is_live(driver_version.as_deref());
+            self.driver_version = driver_version;
+            self.states.fill(DeviceState::default());
+        }
+        // No driver: no devices, until it is loaded again.
+        let devices = neuron::discover(&self.root).unwrap_or_default();
+        if devices == self.devices {
+            return;
+        }
+        self.states = devices
+            .iter()
+            .map(|d| {
+                let same = self.devices.iter().position(|old| old == d);
+                same.map(|i| std::mem::take(&mut self.states[i]))
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.identities = devices.iter().enumerate().map(identity).collect();
+        self.devices = devices;
     }
 
     /// Devices on this host, without reading live values (for callers that
@@ -141,6 +167,7 @@ impl GpuBackend for NeuronBackend {
     }
 
     fn refresh(&mut self) {
+        self.rediscover();
         for (device, state) in self.devices.iter().zip(self.states.iter_mut()) {
             let reading = neuron::read(device);
             match &state.baseline {
@@ -158,7 +185,7 @@ impl GpuBackend for NeuronBackend {
         }
     }
 
-    /// Wait out the first utilization window, at most `timeout`.
+    /// Wait out every device's first utilization window, at most `timeout`.
     fn wait_ready(&mut self, timeout: Duration) {
         if !self.busy_time_is_live {
             return;
@@ -168,7 +195,7 @@ impl GpuBackend for NeuronBackend {
             .iter()
             .filter(|s| s.utilization.is_none())
             .filter_map(|s| s.baseline.as_ref().map(|b| b.at))
-            .min()
+            .max()
         else {
             return;
         };
@@ -327,6 +354,85 @@ mod tests {
         assert_eq!(b.telemetry_state(0), Some("no util"));
         assert!(b.telemetry_notice(0).unwrap().contains("2.25.4.0"));
         assert_eq!(b.memory_used(0), Some(1 << 30));
+    }
+
+    /// The driver publishes devices, and the files in them, one by one while
+    /// it loads: a backend that looked too early catches up.
+    #[test]
+    fn devices_published_later_are_picked_up() {
+        let host = FakeHost::new("neuron-partial");
+        host.write("sys/module/neuron/version", "2.32.27.0\n");
+        host.write(
+            &format!(
+                "{}/neuron1/info/architecture/device_name",
+                neuron::SYSFS_DIR
+            ),
+            "Trainium2\n",
+        );
+        let mut b = NeuronBackend::with_root(host.root.clone()).unwrap();
+        assert_eq!((b.device_count(), b.core_count(0)), (1, Some(0)));
+        assert_eq!(b.memory_used(0), None);
+
+        trn2(&host, 0, 2);
+        trn2(&host, 1, 2);
+        b.refresh();
+        assert_eq!(b.device_count(), 2);
+        let uuids: Vec<_> = b.devices().into_iter().map(|d| d.uuid).collect();
+        assert_eq!(uuids, ["NEURON-SN0000", "NEURON-SN0001"]);
+        assert_eq!(b.core_count(1), Some(2));
+        assert_eq!(b.memory_used(1), Some(2 << 30));
+
+        // A device that did not change keeps its baseline when another appears.
+        b.wait_ready(Duration::from_secs(2));
+        assert_eq!(b.utilization(1), Some(0.0));
+        trn2(&host, 2, 2);
+        b.refresh();
+        assert_eq!(b.device_count(), 3);
+        assert_eq!(b.utilization(1), Some(0.0));
+        assert_eq!(b.utilization(2), None);
+    }
+
+    /// Upgrading the driver under a running monitor: devices go and come back,
+    /// and the new version decides whether utilization is reported.
+    #[test]
+    fn a_driver_upgrade_is_followed() {
+        let host = FakeHost::new("neuron-upgrade");
+        trn2(&host, 0, 1);
+        host.write("sys/module/neuron/version", "2.25.4.0\n");
+        let mut b = NeuronBackend::with_root(host.root.clone()).unwrap();
+        assert_eq!(b.telemetry_state(0), Some("no util"));
+
+        std::fs::remove_dir_all(host.root.join("sys")).unwrap();
+        b.refresh();
+        assert_eq!((b.device_count(), b.driver_version()), (0, None));
+        assert_eq!(b.memory_total(0), None);
+
+        trn2(&host, 0, 1);
+        host.write("sys/module/neuron/version", "2.32.27.0\n");
+        b.refresh();
+        assert_eq!(b.driver_version().as_deref(), Some("2.32.27.0"));
+        assert_eq!(b.telemetry_state(0), Some("wait"));
+        b.wait_ready(Duration::from_secs(2));
+        assert_eq!(b.utilization(0), Some(0.0));
+
+        // Downgraded in place: the last value does not linger.
+        host.write("sys/module/neuron/version", "2.25.4.0\n");
+        b.refresh();
+        assert_eq!(b.utilization(0), None);
+        assert_eq!(b.telemetry_state(0), Some("no util"));
+    }
+
+    /// Devices are read one after another, so their windows end at different
+    /// times: waiting for the first is not enough.
+    #[test]
+    fn wait_ready_waits_for_the_last_device() {
+        let host = FakeHost::new("neuron-wait");
+        trn2(&host, 0, 1);
+        trn2(&host, 1, 1);
+        let mut b = NeuronBackend::with_root(host.root.clone()).unwrap();
+        b.states[1].baseline.as_mut().unwrap().at += Duration::from_millis(200);
+        b.wait_ready(Duration::from_secs(2));
+        assert_eq!((b.utilization(0), b.utilization(1)), (Some(0.0), Some(0.0)));
     }
 
     #[test]

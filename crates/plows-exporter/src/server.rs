@@ -59,8 +59,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // Build collector manager
     #[allow(unused_mut)] // Mutated only when the GPU feature is enabled.
     let mut manager = CollectorManager::new();
-    #[cfg(feature = "gpu")]
-    let mut await_neuron = false;
 
     // Register unified GPU collector (plows-gpu: NVIDIA / AMD / Intel / Apple / TPU / Neuron)
     #[cfg(feature = "gpu")]
@@ -87,7 +85,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             let gpu = collector::gpu::GpuCollector::new(filter);
             if let Err(e) = manager.register(Box::new(gpu)).await {
                 warn!(error = %e, "GPU collector failed to initialize (continuing without it)");
-                await_neuron = filter.neuron && cfg!(target_os = "linux");
             }
         }
     }
@@ -136,10 +133,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         });
     } else {
         warn!("No GPU collectors active — only system metrics will be available");
-        #[cfg(feature = "gpu")]
-        if await_neuron {
-            tokio::spawn(collect_neuron_when_present(interval));
-        }
     }
 
     // Spawn system metrics collection loop
@@ -185,42 +178,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     info!("Shutting down gracefully...");
 
     Ok(())
-}
-
-/// Collect Neuron devices once the driver publishes them. The exporter can
-/// start before the `neuron` module is loaded (boot order, driver upgrade), and
-/// looking again is one directory read.
-#[cfg(feature = "gpu")]
-async fn collect_neuron_when_present(interval: Duration) {
-    let found = loop {
-        tokio::time::sleep(interval).await;
-        if !plows_gpu::neuron::present() {
-            continue;
-        }
-        let mut gpu =
-            collector::gpu::GpuCollector::new(collector::gpu::VendorFilter::neuron_only());
-        match collector::Collector::init(&mut gpu).await {
-            Ok(devices) => {
-                info!(devices, "Neuron devices appeared after startup");
-                break Arc::new(gpu);
-            }
-            Err(e) => warn!(error = %e, "Neuron devices appeared but could not be read"),
-        }
-    };
-    loop {
-        let gpu = Arc::clone(&found);
-        let runtime = tokio::runtime::Handle::current();
-        let collected = tokio::task::spawn_blocking(move || {
-            match runtime.block_on(collector::Collector::collect(&*gpu)) {
-                Ok(snapshots) => update_gpu_metrics(&snapshots),
-                Err(e) => error!(error = %e, "Collection failed"),
-            }
-        });
-        if let Err(e) = collected.await {
-            error!(error = %e, "GPU collection task failed");
-        }
-        tokio::time::sleep(interval).await;
-    }
 }
 
 /// Register the network, WireGuard and probe collectors and start their

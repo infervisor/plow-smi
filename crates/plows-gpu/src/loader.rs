@@ -123,6 +123,12 @@ impl GpuManager {
         Self { backends }
     }
 
+    /// Add a backend that became available after discovery. It goes last, so
+    /// the devices already there keep their index.
+    pub fn add_backend(&mut self, backend: Box<dyn GpuBackend>) {
+        self.backends.push(backend);
+    }
+
     /// Immutable view of active backends.
     pub fn backends(&self) -> &[Box<dyn GpuBackend>] {
         &self.backends

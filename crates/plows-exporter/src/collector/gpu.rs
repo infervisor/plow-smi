@@ -3,8 +3,8 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use plows_gpu::{GpuManager, GpuProcessInfo, Vendor};
-use tracing::debug;
+use plows_gpu::{GpuBackend, GpuManager, GpuProcessInfo, NeuronBackend, Vendor};
+use tracing::{debug, info, warn};
 
 use crate::collector::{Collector, GpuSnapshot};
 use crate::error::{ExporterError, Result};
@@ -35,18 +35,6 @@ impl VendorFilter {
             intel: true,
             apple: true,
             tpu: true,
-            neuron: true,
-        }
-    }
-
-    /// Enable AWS Neuron devices only.
-    pub fn neuron_only() -> Self {
-        Self {
-            nvidia: false,
-            amd: false,
-            intel: false,
-            apple: false,
-            tpu: false,
             neuron: true,
         }
     }
@@ -135,6 +123,22 @@ impl GpuCollector {
     fn vendor_allowed(&self, vendor: Vendor) -> bool {
         self.filter.allows(vendor)
     }
+
+    /// Load the Neuron backend once its driver publishes devices. The `neuron`
+    /// module can be loaded after this process starts (boot order, driver
+    /// upgrade), and looking again is one directory read.
+    fn load_late_neuron(&self, mgr: &mut GpuManager) {
+        if !self.filter.neuron || mgr.backends().iter().any(|b| b.vendor() == Vendor::Aws) {
+            return;
+        }
+        if let Ok(b) = NeuronBackend::try_load() {
+            info!(
+                devices = b.device_count(),
+                "Neuron devices appeared after startup"
+            );
+            mgr.add_backend(Box::new(b));
+        }
+    }
 }
 
 #[async_trait]
@@ -158,10 +162,17 @@ impl Collector for GpuCollector {
             .map(|b| b.device_count())
             .sum();
 
-        if count == 0 {
+        // Without devices there is nothing to collect, except that the Neuron
+        // driver may still be loaded (see `load_late_neuron`).
+        let may_appear = self.filter.neuron && cfg!(target_os = "linux");
+        if count == 0 && !may_appear {
             return Err(ExporterError::GpuInit(
                 "no matching GPUs discovered via plows-gpu".into(),
             ));
+        }
+
+        if count == 0 {
+            warn!("No accelerators found; still watching for the Neuron driver");
         }
 
         self.device_count = count;
@@ -179,6 +190,7 @@ impl Collector for GpuCollector {
             .lock()
             .map_err(|_| ExporterError::GpuInit("GPU manager lock poisoned".into()))?;
 
+        self.load_late_neuron(&mut mgr);
         mgr.refresh_all();
 
         let mut snapshots = Vec::with_capacity(self.device_count);

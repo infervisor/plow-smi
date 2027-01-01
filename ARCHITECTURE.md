@@ -72,7 +72,10 @@ device memory and temperature from `/sys/devices/virtual/neuron_device`, and
 holders from `/proc/<pid>/fd`, with no library and no open of `/dev/neuronN`
 (opening one takes a process slot on the device). Reads are synchronous, like
 AMD's; utilization is the busy-time rate between refreshes at least 500 ms
-apart. Paths are looked up from candidate lists because the layout differs
+apart. Devices and the driver version are read again on each refresh, as the
+driver publishes devices one by one and can be loaded or upgraded later; the
+exporter and `top` add the backend when its driver appears after startup.
+Paths are looked up from candidate lists because the layout differs
 between driver releases. The module never opens a file for writing, and a test
 checks its source for that.
 
