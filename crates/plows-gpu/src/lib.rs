@@ -84,7 +84,8 @@ pub use device::{GpuDevice, Vendor};
 pub use error::{GpuError, Result};
 pub use loader::GpuManager;
 pub use metrics::{
-    CpuClusterMetrics, DeviceMetrics, EngineMetrics, GpuBackend, SocMetrics, TemperatureSensor,
+    CpuClusterMetrics, DeviceMetrics, EccErrors, EngineMetrics, GpuBackend, SocMetrics,
+    TemperatureSensor,
 };
 pub use process::GpuProcessInfo;
 

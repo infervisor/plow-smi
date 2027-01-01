@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::device::{GpuDevice, Vendor};
 use crate::error::Result;
-use crate::metrics::GpuBackend;
+use crate::metrics::{EccErrors, GpuBackend};
 use crate::neuron::{self, Device, Reading};
 use crate::process::GpuProcessInfo;
 
@@ -72,12 +72,6 @@ impl NeuronBackend {
     /// NeuronCores on device `id`.
     pub fn core_count(&self, id: usize) -> Option<usize> {
         self.devices.get(id).map(|d| d.cores.len())
-    }
-
-    /// Average power over the driver's last window, as a percentage of the
-    /// board's maximum. The driver does not publish watts.
-    pub fn power_percent(&self, id: usize) -> Option<f32> {
-        self.reading(id)?.power_percent
     }
 
     fn reading(&self, id: usize) -> Option<&Reading> {
@@ -192,9 +186,20 @@ impl GpuBackend for NeuronBackend {
     }
 
     /// Not in watts: the driver reports power as a share of the board's
-    /// maximum (see [`NeuronBackend::power_percent`]).
+    /// maximum (see [`GpuBackend::power_percent`]).
     fn power_usage(&self, _id: usize) -> Option<f32> {
         None
+    }
+
+    /// Average over the driver's last window (about a minute).
+    fn power_percent(&self, id: usize) -> Option<f32> {
+        self.reading(id)?.power_percent
+    }
+
+    fn ecc_errors(&self, id: usize) -> Vec<EccErrors> {
+        self.reading(id)
+            .map(|r| r.ecc_errors.clone())
+            .unwrap_or_default()
     }
 
     fn fan_speed(&self, _id: usize) -> Option<f32> {

@@ -44,6 +44,11 @@ pub struct GpuSnapshot {
     pub power_usage_mw: Option<u64>,
     /// Power limit in milliwatts.
     pub power_limit_mw: Option<u64>,
+    /// Power draw as a percentage of the board's maximum, from drivers that
+    /// publish no watts (AWS Neuron).
+    pub power_percent: Option<f32>,
+    /// Memory error counts by memory and kind, when the backend reads them.
+    pub ecc_errors: Vec<plows_gpu::EccErrors>,
     /// Core/graphics clock speed in MHz.
     pub clock_core_mhz: Option<u32>,
     /// Memory clock speed in MHz.
@@ -84,6 +89,8 @@ impl GpuSnapshot {
             memory_free_bytes: None,
             power_usage_mw: None,
             power_limit_mw: None,
+            power_percent: None,
+            ecc_errors: Vec::new(),
             clock_core_mhz: None,
             clock_memory_mhz: None,
             temperature_celsius: None,

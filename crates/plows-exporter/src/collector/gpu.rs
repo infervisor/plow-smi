@@ -39,6 +39,18 @@ impl VendorFilter {
         }
     }
 
+    /// Enable AWS Neuron devices only.
+    pub fn neuron_only() -> Self {
+        Self {
+            nvidia: false,
+            amd: false,
+            intel: false,
+            apple: false,
+            tpu: false,
+            neuron: true,
+        }
+    }
+
     fn allows(self, vendor: Vendor) -> bool {
         match vendor {
             Vendor::Nvidia => self.nvidia,
@@ -200,6 +212,8 @@ impl Collector for GpuCollector {
                 });
                 snap.power_usage_mw = m.power_usage.map(|w| (w * 1000.0) as u64);
                 snap.power_limit_mw = m.power_limit.map(|w| (w * 1000.0) as u64);
+                snap.power_percent = backend.power_percent(id);
+                snap.ecc_errors = backend.ecc_errors(id);
                 snap.clock_core_mhz = m.clock_graphics;
                 snap.clock_memory_mhz = m.clock_memory;
                 snap.temperature_celsius = m.temperature.map(|t| t as i64);

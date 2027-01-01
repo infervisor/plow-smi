@@ -57,6 +57,17 @@ pub struct SocMetrics {
     pub temperatures: Vec<TemperatureSensor>,
 }
 
+/// Errors a driver counted in one of a device's memories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EccErrors {
+    /// Where they occurred: `"device"` (HBM) or `"sram"`.
+    pub memory: &'static str,
+    /// `"corrected"`, `"uncorrected"` or `"repairable_uncorrected"`.
+    pub kind: &'static str,
+    /// Errors so far.
+    pub count: u64,
+}
+
 /// Aggregated live metrics for a single device at a point in time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceMetrics {
@@ -137,6 +148,19 @@ pub trait GpuBackend: Send + Sync {
     fn power_limit(&self, id: usize) -> Option<f32> {
         let _ = id;
         None
+    }
+
+    /// Average power as a percentage of the board's maximum, from drivers
+    /// that publish no watts.
+    fn power_percent(&self, id: usize) -> Option<f32> {
+        let _ = id;
+        None
+    }
+
+    /// Memory error counts the driver publishes, by memory and kind.
+    fn ecc_errors(&self, id: usize) -> Vec<EccErrors> {
+        let _ = id;
+        Vec::new()
     }
 
     /// Fan speed. Units are vendor-specific (percent vs RPM); see backend docs.

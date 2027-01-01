@@ -41,6 +41,7 @@ use std::time::Instant;
 
 use crate::amdgpu::read_trim;
 use crate::error::{GpuError, Result};
+use crate::metrics::EccErrors;
 
 /// Where the driver publishes its devices, relative to the host root.
 pub const SYSFS_DIR: &str = "sys/devices/virtual/neuron_device";
@@ -69,6 +70,24 @@ const POWER: &[&str] = &[
 
 /// Candidate paths of the per-die temperature.
 const TEMPERATURE: &[&str] = &["stats/hardware/temperature"];
+
+/// ECC counter files (relative to a device directory) with the memory and the
+/// kind of error each counts. Older drivers publish only some of them.
+const ECC: &[(&str, &str, &str)] = &[
+    ("stats/hardware/mem_ecc_corrected", "device", "corrected"),
+    (
+        "stats/hardware/mem_ecc_uncorrected",
+        "device",
+        "uncorrected",
+    ),
+    (
+        "stats/hardware/mem_ecc_repairable_uncorrected",
+        "device",
+        "repairable_uncorrected",
+    ),
+    ("stats/hardware/sram_ecc_corrected", "sram", "corrected"),
+    ("stats/hardware/sram_ecc_uncorrected", "sram", "uncorrected"),
+];
 
 /// One Neuron device (one `neuronN` directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +146,11 @@ impl Device {
             _ => return None,
         })
     }
+}
+
+/// Whether the driver publishes any device on this host right now.
+pub fn present() -> bool {
+    discover(&crate::amdgpu::host_root()).is_ok()
 }
 
 /// Every Neuron device the driver publishes, ordered by index.
@@ -206,6 +230,8 @@ pub struct Reading {
     /// Average power over the driver's last window, as a percentage of the
     /// board's maximum.
     pub power_percent: Option<f32>,
+    /// Memory error counts, for the counters this driver publishes.
+    pub ecc_errors: Vec<EccErrors>,
 }
 
 /// Read a device's live values: a few small sysfs reads per core.
@@ -224,6 +250,16 @@ pub fn read(device: &Device) -> Reading {
         device_mem: core_dirs.iter().map(|d| first_u64(d, DEVICE_MEM)).collect(),
         temperature: first_text(&device.dir, TEMPERATURE).and_then(|s| parse_temperature(&s)),
         power_percent: first_text(&device.dir, POWER).and_then(|s| parse_power(&s)),
+        ecc_errors: ECC
+            .iter()
+            .filter_map(|&(path, memory, kind)| {
+                Some(EccErrors {
+                    memory,
+                    kind,
+                    count: first_u64(&device.dir, &[path])?,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -442,6 +478,19 @@ pub(crate) mod tests {
         assert_eq!(r.memory_used(), Some(4 << 30));
         assert_eq!(r.temperature, Some(44.0));
         assert_eq!(r.power_percent, Some(35.25));
+        assert_eq!(r.ecc_errors, []);
+        host.write(
+            &format!("{SYSFS_DIR}/neuron0/stats/hardware/mem_ecc_corrected"),
+            "7\n",
+        );
+        assert_eq!(
+            read(d).ecc_errors,
+            [EccErrors {
+                memory: "device",
+                kind: "corrected",
+                count: 7
+            }]
+        );
     }
 
     #[test]
@@ -508,6 +557,7 @@ pub(crate) mod tests {
             device_mem: vec![],
             temperature: None,
             power_percent: None,
+            ecc_errors: vec![],
         };
         // 1 s window: one core busy 750 ms, the other 250 ms → 50 %.
         let ms = 1_000_000_000; // picoseconds

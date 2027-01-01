@@ -37,6 +37,7 @@ pub struct GpuMetrics {
     pub memory_free_bytes: IntGaugeVec,
     pub power_usage_watts: GaugeVec,
     pub power_limit_watts: GaugeVec,
+    pub power_percent: GaugeVec,
     pub clock_core_mhz: IntGaugeVec,
     pub clock_memory_mhz: IntGaugeVec,
     pub temperature_celsius: IntGaugeVec,
@@ -44,6 +45,8 @@ pub struct GpuMetrics {
     /// 1 for the device's current telemetry state (`state` label: `live`,
     /// `idle`, `no lib`...), for backends that report one (TPUs).
     pub telemetry_state: IntGaugeVec,
+    /// Memory errors by `memory` (`device`, `sram`) and `type` label.
+    pub ecc_errors: IntGaugeVec,
 }
 
 impl GpuMetrics {
@@ -65,6 +68,11 @@ impl GpuMetrics {
                 "Current GPU power draw in watts",
             ),
             power_limit_watts: gpu_float_gauge("gpu_power_limit_watts", "GPU power limit in watts"),
+            power_percent: gpu_float_gauge(
+                "gpu_power_percent",
+                "Average power draw as a percentage of the board's maximum, for drivers that \
+                 publish no watts (AWS Neuron; refreshed about once a minute)",
+            ),
             clock_core_mhz: gpu_gauge("gpu_clock_core_mhz", "GPU core/graphics clock speed in MHz"),
             clock_memory_mhz: gpu_gauge("gpu_clock_memory_mhz", "GPU memory clock speed in MHz"),
             temperature_celsius: gpu_gauge(
@@ -75,6 +83,25 @@ impl GpuMetrics {
                 "gpu_fan_speed",
                 "GPU fan speed (percentage for NVIDIA, RPM for AMD)",
             ),
+            ecc_errors: {
+                let labels: Vec<&str> = GPU_LABELS
+                    .iter()
+                    .copied()
+                    .chain(["memory", "type"])
+                    .collect();
+                let gauge = IntGaugeVec::new(
+                    Opts::new(
+                        "gpu_ecc_errors",
+                        "Memory errors counted by the driver, by memory and type",
+                    ),
+                    &labels,
+                )
+                .expect("valid GPU metric");
+                REGISTRY
+                    .register(Box::new(gauge.clone()))
+                    .expect("unique GPU metric");
+                gauge
+            },
             telemetry_state: {
                 let labels: Vec<&str> = GPU_LABELS.iter().copied().chain(["state"]).collect();
                 let gauge = IntGaugeVec::new(
@@ -159,6 +186,7 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
             }
             let _ = GPU_METRICS.power_usage_watts.remove_label_values(&labels);
             let _ = GPU_METRICS.power_limit_watts.remove_label_values(&labels);
+            let _ = GPU_METRICS.power_percent.remove_label_values(&labels);
         }
         if let Some(soc) = &old.soc {
             match current.and_then(|s| s.soc.as_ref()) {
@@ -170,6 +198,7 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
     previous.clear();
     // One series per device, for its current state only: rebuilt each time.
     GPU_METRICS.telemetry_state.reset();
+    GPU_METRICS.ecc_errors.reset();
     for snap in snapshots {
         let index = snap.index.to_string();
         let labels = [
@@ -184,6 +213,14 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
                 .telemetry_state
                 .with_label_values(&[labels[0], labels[1], labels[2], labels[3], labels[4], state])
                 .set(1);
+        }
+        for e in &snap.ecc_errors {
+            GPU_METRICS
+                .ecc_errors
+                .with_label_values(&[
+                    labels[0], labels[1], labels[2], labels[3], labels[4], e.memory, e.kind,
+                ])
+                .set(i64::try_from(e.count).unwrap_or(i64::MAX));
         }
         if snap.vendor == "apple" {
             if let Some(soc) = &snap.soc {
@@ -209,11 +246,21 @@ pub fn update_gpu_metrics(snapshots: &[crate::collector::GpuSnapshot]) {
             }
         }
         for (gauge, value) in [
-            (&GPU_METRICS.power_usage_watts, snap.power_usage_mw),
-            (&GPU_METRICS.power_limit_watts, snap.power_limit_mw),
+            (
+                &GPU_METRICS.power_usage_watts,
+                snap.power_usage_mw.map(|mw| mw as f64 / 1000.0),
+            ),
+            (
+                &GPU_METRICS.power_limit_watts,
+                snap.power_limit_mw.map(|mw| mw as f64 / 1000.0),
+            ),
+            (
+                &GPU_METRICS.power_percent,
+                snap.power_percent.map(f64::from),
+            ),
         ] {
             if let Some(value) = value {
-                gauge.with_label_values(&labels).set(value as f64 / 1000.0);
+                gauge.with_label_values(&labels).set(value);
             } else {
                 let _ = gauge.remove_label_values(&labels);
             }
